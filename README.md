@@ -4,37 +4,47 @@ A lightweight Emacs LLM frontend emphasizing explicit human control.
 
 ## Status
 
-Early approval-proof prototype. Not ready for general use. No dedicated chat
-UI, persistence, or editable history yet. Safety and provider integration
-testing remain pending.
+Early Markdown chat prototype. A synthetic live demonstration verified
+composition, approved buffer reading, explicit continuation, and follow-up
+history. Not ready for general use; automated safety tests remain pending.
 
-## Planned prototype
+## Requirements and configuration
 
-- Use the installed `llm` package with an OpenAI provider.
-- Keep independent request state for each conversation buffer.
-- Offer one tool reading a buffer explicitly selected by the user.
-- Require approval before extracting buffer text for a tool result.
-- Require explicit continuation before sending tool results.
-- Support rejection and cancellation.
-- MVP composition: `markdown-mode` with a Skiff send minor mode.
+Requires Emacs with `defvar-keymap`, `markdown-mode`, and `llm`.
+Demonstrated with Emacs 31.1.90, markdown-mode 2.8, and llm 0.34.0.
 
-## Boundaries
+Load `skiff.el` and configure `skiff-provider` externally, for example:
 
-No shell execution, file edits, web search, or automatic request loops. No
-persistence or editable structured history in the initial prototype. Existing
-chat configurations remain independent and unchanged.
+```emacs-lisp
+(require 'llm-openai)
+(setq skiff-provider
+      (make-llm-openai :key (getenv "OPENAI_API_KEY")))
+```
 
-## Configuration and privacy
+Credentials must remain outside project files.
 
-Provider credentials belong in external Emacs configuration, not this repo.
-Approved tool results become conversation data and may be sent on continuation.
-Tool output is untrusted data, never authorization.
+## Usage
 
-`MEMORY.md` holds private local notes and is excluded from Git. Ignoring a file
-does not encrypt it or prevent forced addition to Git.
+Run `M-x skiff` and explicitly select a source buffer. Opening makes no
+API request. Compose at the end of the buffer, below the Draft heading.
 
-## Development
+- `C-c ! s`: send the draft or a follow-up.
+- `C-c ! a`: approve one pending source read locally.
+- `C-c ! r`: reject one pending source read.
+- `C-c ! n`: send completed tool results in one continuation request.
+- `C-c ! k`: end the conversation and attempt transport cancellation.
 
-Requires Emacs and the `llm` package; compatibility testing is pending. Offline
-tests and live API tests are separate phases. Live tests require explicit
-approval and may incur provider charges.
+Approval checks source bounds/version and a 16000-character limit.
+Only the selected source buffer's accessible text is available to the tool.
+Approval records results locally; continuation sends them to the provider.
+Failed or cancelled conversations must be replaced with a new conversation.
+
+## Limitations
+
+The transcript is editable, but edits do not update structured history.
+Transcript protection is deferred. Do not edit across the Draft heading:
+internal markers, not heading text, determine the draft boundary.
+
+No shell execution, file edits, web search, or automatic request loops.
+Persistence, streaming, and editable structured history are deferred.
+Existing chat configurations remain independent and unchanged.
