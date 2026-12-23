@@ -6,7 +6,8 @@ A lightweight Emacs LLM frontend emphasizing explicit human control.
 
 Early Markdown chat prototype. A synthetic live demonstration verified
 composition, approved buffer reading, explicit continuation, and follow-up
-history. Not ready for general use; automated safety tests remain pending.
+history. Two offline unit tests cover rejection and stale-source approval. Not
+ready for general use; broader safety coverage remains pending.
 
 ## Requirements and configuration
 
