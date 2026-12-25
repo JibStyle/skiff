@@ -10,8 +10,8 @@ tool-only responses. Sending requires history ending in user input. Parse
 message boundaries, not rendered tool records; validate before sending. Open a
 transcript and resume by composing and sending a new user message. Normalize
 assistant headings to H3 or deeper, leaving code blocks untouched. Do not
-automatically reflow code, captured output, or permanent tool records. Title
-generation is omitted.
+automatically reflow code, captured output, or permanent tool records. Optional
+title generation is retained for future improvement.
 
 ## Requests and tool lifecycle
 
