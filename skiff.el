@@ -449,19 +449,16 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
 
 ;; Request Handling
 
-(defvar-local skiff--request-conversation-start (make-marker)
+(defvar-local skiff--request-conversation-start nil
   "Position where conversation for request starts.")
 
-(defvar-local skiff--request-conversation-end
-    (let ((marker  (make-marker)))
-      (set-marker-insertion-type marker t)
-      marker)
+(defvar-local skiff--request-conversation-end nil
   "Position where conversation for request ends.")
 
 (defvar-local skiff--request-messages '()
   "Messages for request.")
 
-(defvar-local skiff--request-assistant-start (make-marker)
+(defvar-local skiff--request-assistant-start nil
   "Position where assistant message content for request starts.")
 
 (defvar-local skiff--request nil
@@ -471,16 +468,16 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
   "Send request to LLM."
   (when skiff--request
     (user-error "Another pending LLM request in progress."))
-  (set-marker skiff--request-conversation-start
-              (skiff--conversation-pos-start))
-  (set-marker skiff--request-conversation-end
-              (skiff--conversation-pos-end))
+  (setq skiff--request-conversation-start
+        (copy-marker (skiff--conversation-pos-start))
+        skiff--request-conversation-end
+        (copy-marker (skiff--conversation-pos-end) t))
   (setq skiff--request-messages (skiff--conversation-get-messages))
   (save-excursion
     (goto-char skiff--request-conversation-end)
     (skiff--conversation-insert-message-assistant
      skiff--request-conversation-end)
-    (set-marker skiff--request-assistant-start (point))
+    (setq skiff--request-assistant-start (copy-marker (point)))
     (if skiff-generate-titles
         (skiff--do-request-titles)
       (skiff--do-request-message))))
