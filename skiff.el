@@ -548,15 +548,21 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
   "Cancel LLM request in progress."
   (if skiff--request
       (progn
-        ;; TODO: Remove hack
-        ;;
-        ;; There is a bug in plz.el where current buffer is killed by a timer
-        ;; after canceling a request. We work around it by switching to a temp
-        ;; buffer which will be killed by the bug.
-        (llm-cancel-request skiff--request)
-        (setq skiff--request nil)
-        (switch-to-buffer (generate-new-buffer "*skiff--temp*"))
-        (message "Request cancelled."))
+        (let ((request skiff--request))
+          (setq skiff--request nil)
+          (llm-cancel-request request)
+          (when nil
+            ;; TODO: Remove hack
+            ;;
+            ;; There was a bug in plz.el where current buffer is killed by a
+            ;; timer after canceling a request. We work around it by switching
+            ;; to a temp buffer which will be killed by the bug.
+            ;;
+            ;; The bug has not been observed recently, so we are disabling this
+            ;; code but keeping it for historical purpose in case the bug
+            ;; resurfaces.
+            (switch-to-buffer (generate-new-buffer "*skiff--temp*")))
+          (message "Request cancelled.")))
     (user-error "No LLM request in progress.")))
 
 ;; Misc
