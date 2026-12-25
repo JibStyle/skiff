@@ -408,24 +408,36 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
   skiff--llm-provider-selected)
 
 (defun skiff--llm-send (messages buffer point callback)
-  "Send MESSAGES in BUFFER at POINT with CALLBACK."
-  (llm-chat-streaming-to-point
-   (skiff--llm-provider)
-   (llm-make-chat-prompt messages :context (skiff--system-prompt))
-   buffer
-   point
-   callback))
+  "Send MESSAGES and stream into BUFFER at POINT, then call CALLBACK."
+  (with-current-buffer buffer
+    (let* ((start (copy-marker point))
+           (end (copy-marker point t))
+           (insert-text
+            (lambda (text)
+              (save-excursion
+                (goto-char start)
+                (delete-region start end)
+                (insert text)))))
+      (llm-chat-streaming
+       (skiff--llm-provider)
+       (llm-make-chat-prompt messages :context (skiff--system-prompt))
+       (skiff--request-callback insert-text)
+       (skiff--request-callback
+        (lambda (text)
+          (funcall insert-text text)
+          (funcall callback)))
+       (skiff--request-callback #'skiff--request-fail)))))
 
 (defun skiff--llm-send-title-request (messages callback)
-  "Request title for MESSAGES in BUFFER at POINT with CALLBACK."
+  "Request titles for MESSAGES, then call CALLBACK."
   (llm-chat-async
    (skiff--llm-provider)
    (llm-make-chat-prompt
     messages
     :context (skiff--system-prompt)
     :response-format (skiff--llm-title-response-format))
-   callback
-   (lambda (_ msg) (error "Error calling the LLM: %s" msg))))
+   (skiff--request-callback callback)
+   (skiff--request-callback #'skiff--request-fail)))
 
 (defun skiff--llm-title-response-format ()
   "Generate response format for generating message titles."
@@ -464,15 +476,46 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
 (defvar-local skiff--request nil
   "Request in progress to LLM.")
 
+(defvar-local skiff--request-token nil
+  "Identity of the active request sequence, including title generation.")
+
+(defun skiff--request-callback (callback)
+  "Wrap CALLBACK for the current buffer and request identity."
+  (let ((buffer (current-buffer))
+        (token skiff--request-token))
+    (lambda (&rest args)
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (when (and token (eq token skiff--request-token))
+            (apply callback args)))))))
+
+(defun skiff--request-fail (type text)
+  "Clear active request state and report TYPE and TEXT."
+  (setq skiff--request-token nil
+        skiff--request nil)
+  (message "Skiff: %s: %s" type text))
+
+(defun skiff--request-launch (start)
+  "Call START and retain its handle only while this request is active."
+  (let ((token skiff--request-token))
+    (condition-case err
+        (let ((request (funcall start)))
+          (when (eq token skiff--request-token)
+            (setq skiff--request request)))
+      (error
+       (when (eq token skiff--request-token)
+         (skiff--request-fail (car err) (error-message-string err)))))))
+
 (defun skiff--do-send ()
   "Send request to LLM."
-  (when skiff--request
-    (user-error "Another pending LLM request in progress."))
+  (when skiff--request-token
+    (user-error "Skiff: Another pending LLM request in progress."))
   (setq skiff--request-conversation-start
         (copy-marker (skiff--conversation-pos-start))
         skiff--request-conversation-end
         (copy-marker (skiff--conversation-pos-end) t))
   (setq skiff--request-messages (skiff--conversation-get-messages))
+  (setq skiff--request-token (make-symbol "skiff-request"))
   (save-excursion
     (goto-char skiff--request-conversation-end)
     (skiff--conversation-insert-message-assistant
@@ -484,86 +527,101 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
 
 (defun skiff--do-request-titles ()
   "Send request for message and conversation titles."
-  (setq
-   skiff--request
-   (skiff--llm-send-title-request
-    skiff--request-messages
-    (lambda (json-string)
-      (let* ((json (json-read-from-string json-string))
-             (conversation-title (assoc-default 'conversation-title json))
-             (user-title (assoc-default 'user-title json))
-             (assistant-title (assoc-default 'assistant-title json)))
-        (save-excursion
-          (goto-char skiff--request-conversation-start)
-          (skiff--markdown-set-header 1 conversation-title)
-          (goto-char skiff--request-assistant-start)
-          (markdown-back-to-heading t)
-          (skiff--markdown-set-header 2 assistant-title)
-          (goto-char skiff--request-assistant-start)
-          (markdown-backward-same-level 1)
-          (skiff--markdown-set-header 2 user-title))
-        (skiff--do-request-message))))))
+  (skiff--request-launch
+   (lambda ()
+     (skiff--llm-send-title-request
+      skiff--request-messages
+      (lambda (json-string)
+        (condition-case err
+            (let* ((json (json-read-from-string json-string))
+                   (conversation-title
+                    (assoc-default 'conversation-title json))
+                   (user-title (assoc-default 'user-title json))
+                   (assistant-title (assoc-default 'assistant-title json)))
+              (save-excursion
+                (goto-char skiff--request-conversation-start)
+                (skiff--markdown-set-header 1 conversation-title)
+                (goto-char skiff--request-assistant-start)
+                (markdown-back-to-heading t)
+                (skiff--markdown-set-header 2 assistant-title)
+                (goto-char skiff--request-assistant-start)
+                (markdown-backward-same-level 1)
+                (skiff--markdown-set-header 2 user-title))
+              (setq skiff--request-token (make-symbol "skiff-request")
+                    skiff--request nil)
+              (skiff--do-request-message))
+          (error
+           (skiff--request-fail (car err)
+                                (error-message-string err)))))))))
 
 (defun skiff--do-request-message ()
   "Send request for assistant response message."
-  (setq
-   skiff--request
-   (skiff--llm-send
-    skiff--request-messages
-    (current-buffer)
-    skiff--request-assistant-start
-    (lambda ()
-      (setq skiff--request nil)
-      (save-excursion
-        (skiff--conversation-ensure-content-levels
-         skiff--request-assistant-start
-         skiff--request-conversation-end)
-        (goto-char skiff--request-conversation-end)
-        (skiff--conversation-insert-message-user
-         skiff--request-conversation-end)
-        (when auto-fill-function
-          (fill-region skiff--request-assistant-start
-                       skiff--request-conversation-end)
-          (delete-trailing-whitespace skiff--request-assistant-start
-                                      skiff--request-conversation-end)
-          (skiff--fix-list-fill-code-block
-           skiff--request-assistant-start
-           skiff--request-conversation-end)
-          (font-lock-flush
-           skiff--request-assistant-start
-           skiff--request-conversation-end)
-          (font-lock-ensure
-           skiff--request-assistant-start
-           skiff--request-conversation-end))
+  (skiff--request-launch
+   (lambda ()
+     (skiff--llm-send
+      skiff--request-messages
+      (current-buffer)
+      skiff--request-assistant-start
+      (lambda ()
+        (setq skiff--request-token nil
+              skiff--request nil)
         (save-excursion
+          (skiff--conversation-ensure-content-levels
+           skiff--request-assistant-start
+           skiff--request-conversation-end)
           (goto-char skiff--request-conversation-end)
-          (let ((skiff--request-cursor (point)))
-            (while (> (point) skiff--request-assistant-start)
-              (setq skiff--request-cursor (point))
-              (when (markdown-table-at-point-p)
-                (markdown-table-align))
-              (markdown-backward-block)))))))))
+          (skiff--conversation-insert-message-user
+           skiff--request-conversation-end)
+          (when auto-fill-function
+            (fill-region skiff--request-assistant-start
+                         skiff--request-conversation-end)
+            (delete-trailing-whitespace skiff--request-assistant-start
+                                        skiff--request-conversation-end)
+            (skiff--fix-list-fill-code-block
+             skiff--request-assistant-start
+             skiff--request-conversation-end)
+            (font-lock-flush
+             skiff--request-assistant-start
+             skiff--request-conversation-end)
+            (font-lock-ensure
+             skiff--request-assistant-start
+             skiff--request-conversation-end))
+          (save-excursion
+            (goto-char skiff--request-conversation-end)
+            (let ((skiff--request-cursor (point)))
+              (while (> (point) skiff--request-assistant-start)
+                (setq skiff--request-cursor (point))
+                (when (markdown-table-at-point-p)
+                  (markdown-table-align))
+                (markdown-backward-block))))))))))
 
 (defun skiff--do-cancel ()
-  "Cancel LLM request in progress."
-  (if skiff--request
-      (progn
-        (let ((request skiff--request))
-          (setq skiff--request nil)
-          (llm-cancel-request request)
-          (when nil
-            ;; TODO: Remove hack
-            ;;
-            ;; There was a bug in plz.el where current buffer is killed by a
-            ;; timer after canceling a request. We work around it by switching
-            ;; to a temp buffer which will be killed by the bug.
-            ;;
-            ;; The bug has not been observed recently, so we are disabling this
-            ;; code but keeping it for historical purpose in case the bug
-            ;; resurfaces.
-            (switch-to-buffer (generate-new-buffer "*skiff--temp*")))
-          (message "Request cancelled.")))
-    (user-error "No LLM request in progress.")))
+  "Cancel the active request, ignoring subsequent callbacks."
+  (unless skiff--request-token
+    (user-error "No LLM request in progress."))
+  (let ((request skiff--request))
+    (setq skiff--request-token nil
+          skiff--request nil)
+    (if request
+        (condition-case err
+            (progn
+              (when nil
+                ;; TODO: Remove hack
+                ;;
+                ;; There was a bug in plz.el where current buffer is killed by
+                ;; a timer after canceling a request. We work around it by
+                ;; switching to a temp buffer which will be killed by the bug.
+                ;;
+                ;; The bug has not been observed recently, so we are disabling
+                ;; this code but keeping it for historical purpose in case the
+                ;; bug resurfaces.
+                (switch-to-buffer (generate-new-buffer "*skiff--temp*")))
+              (llm-cancel-request request)
+              (message "Skiff: request cancelled."))
+          (error
+           (message "Skiff: callbacks disabled; cancellation failed: %s"
+                    (error-message-string err))))
+      (message "Skiff: request cancelled."))))
 
 ;; Misc
 
