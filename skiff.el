@@ -17,19 +17,21 @@
 
 (defcustom skiff-system-prompt-file
   (expand-file-name "skiff-system-prompt.md" user-emacs-directory)
-  "File containing the system prompt."
+  "File containing the system prompt, or nil to use no system prompt."
   :group 'skiff
-  :type 'file)
+  :type '(choice (const :tag "No system prompt" nil)
+                 (file :tag "System prompt file")))
 
 (defun skiff--system-prompt ()
-  "Read system prompt, or return nil if missing or blank."
-  (condition-case nil
-      (with-temp-buffer
-        (insert-file-contents skiff-system-prompt-file)
-        (let ((prompt (string-trim (buffer-string))))
-          (unless (string-empty-p prompt)
-            prompt)))
-    (file-missing nil)))
+  "Read the configured system prompt, or return nil if unavailable."
+  (when skiff-system-prompt-file
+    (condition-case nil
+        (with-temp-buffer
+          (insert-file-contents skiff-system-prompt-file)
+          (let ((prompt (string-trim (buffer-string))))
+            (unless (string-empty-p prompt)
+              prompt)))
+      (file-missing nil))))
 
 (defcustom skiff-generate-titles t
   "Nonnil if LLM should generate message and conversation titles."
@@ -40,6 +42,11 @@
   "Max length of generated message titles."
   :group 'skiff
   :type 'integer)
+
+(defcustom skiff-normalize-responses t
+  "Whether to normalize completed assistant responses."
+  :group 'skiff
+  :type 'boolean)
 
 (defvar skiff-mode-map
   (let ((map (make-sparse-keymap)))
@@ -395,6 +402,35 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
   (markdown-insert-header 2 "Assistant")
   (skiff--conversation-ensure-four-newlines))
 
+(defun skiff--conversation-normalize (beg end)
+  "Normalize assistant response text between BEG and END."
+  (save-excursion
+    (skiff--conversation-ensure-content-levels beg end)
+    (when auto-fill-function
+      (fill-region beg end)
+      (delete-trailing-whitespace beg end)
+      (skiff--fix-list-fill-code-block beg end)
+      (font-lock-flush beg end)
+      (font-lock-ensure beg end))
+    (goto-char end)
+    (while (> (point) beg)
+      (when (markdown-table-at-point-p)
+        (markdown-table-align))
+      (markdown-backward-block))))
+
+(defun skiff--conversation-set-titles
+    (conversation-title user-title assistant-title)
+  "Set CONVERSATION-TITLE, USER-TITLE, and ASSISTANT-TITLE."
+  (save-excursion
+    (goto-char skiff--request-conversation-start)
+    (skiff--markdown-set-header 1 conversation-title)
+    (goto-char skiff--request-assistant-start)
+    (markdown-back-to-heading t)
+    (skiff--markdown-set-header 2 assistant-title)
+    (goto-char skiff--request-assistant-start)
+    (markdown-backward-same-level 1)
+    (skiff--markdown-set-header 2 user-title)))
+
 ;; LLM interaction
 
 (defvar-local skiff--llm-provider-selected nil
@@ -458,6 +494,13 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
                   :description "Summary of user message"))
     :required
     ["conversation-title" "assistant-title" "user-title"]))
+
+(defun skiff--llm-parse-titles (json-string)
+  "Return conversation, user, and assistant titles from JSON-STRING."
+  (let ((json (json-read-from-string json-string)))
+    (list (assoc-default 'conversation-title json)
+          (assoc-default 'user-title json)
+          (assoc-default 'assistant-title json))))
 
 ;; Request Handling
 
@@ -533,20 +576,9 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
       skiff--request-messages
       (lambda (json-string)
         (condition-case err
-            (let* ((json (json-read-from-string json-string))
-                   (conversation-title
-                    (assoc-default 'conversation-title json))
-                   (user-title (assoc-default 'user-title json))
-                   (assistant-title (assoc-default 'assistant-title json)))
-              (save-excursion
-                (goto-char skiff--request-conversation-start)
-                (skiff--markdown-set-header 1 conversation-title)
-                (goto-char skiff--request-assistant-start)
-                (markdown-back-to-heading t)
-                (skiff--markdown-set-header 2 assistant-title)
-                (goto-char skiff--request-assistant-start)
-                (markdown-backward-same-level 1)
-                (skiff--markdown-set-header 2 user-title))
+            (progn
+              (apply #'skiff--conversation-set-titles
+                     (skiff--llm-parse-titles json-string))
               (setq skiff--request-token (make-symbol "skiff-request")
                     skiff--request nil)
               (skiff--do-request-message))
@@ -565,35 +597,13 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
       (lambda ()
         (setq skiff--request-token nil
               skiff--request nil)
-        (save-excursion
-          (skiff--conversation-ensure-content-levels
+        (when skiff-normalize-responses
+          (skiff--conversation-normalize
            skiff--request-assistant-start
-           skiff--request-conversation-end)
-          (goto-char skiff--request-conversation-end)
+           skiff--request-conversation-end))
+        (save-excursion
           (skiff--conversation-insert-message-user
-           skiff--request-conversation-end)
-          (when auto-fill-function
-            (fill-region skiff--request-assistant-start
-                         skiff--request-conversation-end)
-            (delete-trailing-whitespace skiff--request-assistant-start
-                                        skiff--request-conversation-end)
-            (skiff--fix-list-fill-code-block
-             skiff--request-assistant-start
-             skiff--request-conversation-end)
-            (font-lock-flush
-             skiff--request-assistant-start
-             skiff--request-conversation-end)
-            (font-lock-ensure
-             skiff--request-assistant-start
-             skiff--request-conversation-end))
-          (save-excursion
-            (goto-char skiff--request-conversation-end)
-            (let ((skiff--request-cursor (point)))
-              (while (> (point) skiff--request-assistant-start)
-                (setq skiff--request-cursor (point))
-                (when (markdown-table-at-point-p)
-                  (markdown-table-align))
-                (markdown-backward-block))))))))))
+           skiff--request-conversation-end)))))))
 
 (defun skiff--do-cancel ()
   "Cancel the active request, ignoring subsequent callbacks."
