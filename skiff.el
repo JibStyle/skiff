@@ -3,7 +3,7 @@
 (require 'llm)
 (require 'markdown-mode)
 
-;; Customization
+;;;; Customization
 
 (defgroup skiff nil
   "Human-controlled Markdown chat."
@@ -22,17 +22,6 @@
   :type '(choice (const :tag "No system prompt" nil)
                  (file :tag "System prompt file")))
 
-(defun skiff--system-prompt ()
-  "Read the configured system prompt, or return nil if unavailable."
-  (when skiff-system-prompt-file
-    (condition-case nil
-        (with-temp-buffer
-          (insert-file-contents skiff-system-prompt-file)
-          (let ((prompt (string-trim (buffer-string))))
-            (unless (string-empty-p prompt)
-              prompt)))
-      (file-missing nil))))
-
 (defcustom skiff-generate-titles t
   "Nonnil if LLM should generate message and conversation titles."
   :group 'skiff
@@ -48,6 +37,8 @@
   :group 'skiff
   :type 'boolean)
 
+;;;; Mode and Keymap
+
 (defvar skiff-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c RET") 'skiff-send)
@@ -60,10 +51,10 @@
 
 (define-minor-mode skiff-mode
   "Minor mode for LLM interaction in markdown buffer."
-  :lighter " gpt"
+  :lighter " Skiff"
   :group 'skiff)
 
-;; Commands
+;;;; Commands
 
 (defun skiff ()
   "Get or create an LLM buffer with persistent mode settings."
@@ -103,9 +94,9 @@
   "Select LLM provider."
   (interactive)
   (let ((keys (mapcar #'car skiff-providers)))
-    (setq skiff--llm-provider-selected
-          (eval (cdr (assoc-string (completing-read "Select model: " keys)
-                                   skiff-providers))))))
+    (skiff--llm-select-provider
+     (eval (cdr (assoc-string (completing-read "Select model: " keys)
+                              skiff-providers))))))
 
 (defun skiff-copy-code-as-kill (&optional beg end omit-language)
   "Copy region BEG to END, or buffer, as a fenced Markdown code block.
@@ -182,7 +173,27 @@ Choose its major mode from the fence's language label."
       (read-only-mode 1))
     (pop-to-buffer buffer)))
 
-;; Markdown
+;;;; Request State
+
+(defvar-local skiff--request-conversation-start nil
+  "Position where conversation for request starts.")
+
+(defvar-local skiff--request-conversation-end nil
+  "Position where conversation for request ends.")
+
+(defvar-local skiff--request-messages '()
+  "Messages for request.")
+
+(defvar-local skiff--request-assistant-start nil
+  "Position where assistant message content for request starts.")
+
+(defvar-local skiff--request nil
+  "Request in progress to LLM.")
+
+(defvar-local skiff--request-token nil
+  "Identity of the active request sequence, including title generation.")
+
+;;;; Markdown
 
 (defun skiff--markdown-up-to-level (level)
   "Move up to heading at LEVEL."
@@ -314,7 +325,28 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
     "\n")
    "\n"))
 
-;; Conversation Parsing
+(defun skiff--markdown-fix-list-fill-code-block (beg end)
+  "Fix list item fill when followed by code block between BEG and END."
+  (with-restriction beg end
+    (save-excursion
+      (goto-char (point-min))
+      (atomic-change-group
+        (while (re-search-forward "\n *```.*\n" nil t)
+          (goto-char (match-beginning 0))
+          (save-excursion
+            (save-match-data
+              (insert ?\n)
+              (forward-char -1)
+              (fill-paragraph)
+              (delete-char 1)))
+          (goto-char (match-end 0))
+          (save-excursion
+            (save-match-data
+              (insert ?\n)
+              (fill-paragraph)
+              (delete-char -1))))))))
+
+;;;; Conversation Parsing
 
 (defun skiff--conversation-pos-start ()
   "Get location of conversation start."
@@ -409,7 +441,7 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
     (when auto-fill-function
       (fill-region beg end)
       (delete-trailing-whitespace beg end)
-      (skiff--fix-list-fill-code-block beg end)
+      (skiff--markdown-fix-list-fill-code-block beg end)
       (font-lock-flush beg end)
       (font-lock-ensure beg end))
     (goto-char end)
@@ -431,10 +463,14 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
     (markdown-backward-same-level 1)
     (skiff--markdown-set-header 2 user-title)))
 
-;; LLM interaction
+;;;; LLM interaction
 
 (defvar-local skiff--llm-provider-selected nil
   "LLM provider selected by user.")
+
+(defun skiff--llm-select-provider (provider)
+  "Set PROVIDER as selected for future requests."
+  (setq skiff--llm-provider-selected provider))
 
 (defun skiff--llm-provider ()
   "Get selected LLM provider, or first in list if none selected."
@@ -442,6 +478,17 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
     (setq skiff--llm-provider-selected
           (eval (cdr (nth 0 skiff-providers)))))
   skiff--llm-provider-selected)
+
+(defun skiff--llm-context ()
+  "Read the configured system prompt, or return nil if unavailable."
+  (when skiff-system-prompt-file
+    (condition-case nil
+        (with-temp-buffer
+          (insert-file-contents skiff-system-prompt-file)
+          (let ((prompt (string-trim (buffer-string))))
+            (unless (string-empty-p prompt)
+              prompt)))
+      (file-missing nil))))
 
 (defun skiff--llm-send (messages buffer point callback)
   "Send MESSAGES and stream into BUFFER at POINT, then call CALLBACK."
@@ -456,7 +503,7 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
                 (insert text)))))
       (llm-chat-streaming
        (skiff--llm-provider)
-       (llm-make-chat-prompt messages :context (skiff--system-prompt))
+       (llm-make-chat-prompt messages :context (skiff--llm-context))
        (skiff--request-callback insert-text)
        (skiff--request-callback
         (lambda (text)
@@ -470,7 +517,7 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
    (skiff--llm-provider)
    (llm-make-chat-prompt
     messages
-    :context (skiff--system-prompt)
+    :context (skiff--llm-context)
     :response-format (skiff--llm-title-response-format))
    (skiff--request-callback callback)
    (skiff--request-callback #'skiff--request-fail)))
@@ -502,25 +549,7 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
           (assoc-default 'user-title json)
           (assoc-default 'assistant-title json))))
 
-;; Request Handling
-
-(defvar-local skiff--request-conversation-start nil
-  "Position where conversation for request starts.")
-
-(defvar-local skiff--request-conversation-end nil
-  "Position where conversation for request ends.")
-
-(defvar-local skiff--request-messages '()
-  "Messages for request.")
-
-(defvar-local skiff--request-assistant-start nil
-  "Position where assistant message content for request starts.")
-
-(defvar-local skiff--request nil
-  "Request in progress to LLM.")
-
-(defvar-local skiff--request-token nil
-  "Identity of the active request sequence, including title generation.")
+;;;; Request Handling
 
 (defun skiff--request-callback (callback)
   "Wrap CALLBACK for the current buffer and request identity."
@@ -632,29 +661,6 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
            (message "Skiff: callbacks disabled; cancellation failed: %s"
                     (error-message-string err))))
       (message "Skiff: request cancelled."))))
-
-;; Misc
-
-(defun skiff--fix-list-fill-code-block (beg end)
-  "Fix list item fill when followed by code block between BEG and END."
-  (with-restriction beg end
-    (save-excursion
-      (goto-char (point-min))
-      (atomic-change-group
-        (while (re-search-forward "\n *```.*\n" nil t)
-          (goto-char (match-beginning 0))
-          (save-excursion
-            (save-match-data
-              (insert ?\n)
-              (forward-char -1)
-              (fill-paragraph)
-              (delete-char 1)))
-          (goto-char (match-end 0))
-          (save-excursion
-            (save-match-data
-              (insert ?\n)
-              (fill-paragraph)
-              (delete-char -1))))))))
 
 (provide 'skiff)
 ;;; skiff.el ends here
