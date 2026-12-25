@@ -440,14 +440,16 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
     (skiff--conversation-ensure-content-levels beg end)
     (when auto-fill-function
       (fill-region beg end)
-      (skiff--markdown-fix-list-fill-code-block beg end))
+      ;; (skiff--markdown-fix-list-fill-code-block beg end)
+      )
     (goto-char end)
-    (while (> (point) beg)
-      (when (markdown-table-at-point-p)
-        (markdown-table-align))
-      (markdown-backward-block))
-    (font-lock-flush beg end)
-    (font-lock-ensure beg end)))
+    ;; (while (> (point) beg)
+    ;;   (when (markdown-table-at-point-p)
+    ;;     (markdown-table-align))
+    ;;   (markdown-backward-block))
+    ;; (font-lock-flush beg end)
+    ;; (font-lock-ensure beg end)
+    ))
 
 (defun skiff--conversation-set-titles
     (conversation-title user-title assistant-title)
