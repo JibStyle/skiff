@@ -1,51 +1,70 @@
 # Skiff
 
-A lightweight Emacs LLM frontend emphasizing explicit human control.
+Skiff is a lightweight Emacs LLM frontend built around editable Markdown.
+Conversations are ordinary text: save them, search them, version them, share
+them, or open them later and resume chatting. Multiple conversations can live
+in one file, without a separate conversation database.
 
-## Status
+Streaming chat, provider selection, cancellation, optional response
+normalization, and generated titles are implemented. Tool execution is planned;
+see [tool-use plans](docs/tools.md).
 
-Early Markdown chat prototype. A synthetic live demonstration verified
-composition, approved buffer reading, explicit continuation, and follow-up
-history. Two offline unit tests cover rejection and stale-source approval. Not
-ready for general use; broader safety coverage remains pending.
+## Requirements and setup
 
-## Requirements and configuration
+Install `markdown-mode` and `llm`, plus their dependencies. Development has
+used Emacs 31.1.90, markdown-mode 2.8, and llm 0.34.0. Other versions and
+provider combinations have not been comprehensively tested.
 
-Requires Emacs with `defvar-keymap`, `markdown-mode`, and `llm`.
-Demonstrated with Emacs 31.1.90, markdown-mode 2.8, and llm 0.34.0.
-
-Load `skiff.el` and configure `skiff-provider` externally, for example:
+Configure the checkout using `use-package`:
 
 ```emacs-lisp
-(require 'llm-openai)
-(setq skiff-provider
-      (make-llm-openai :key (getenv "OPENAI_API_KEY")))
+(use-package skiff
+  :load-path "~/repos/skiff"
+  :commands (skiff skiff-mode)
+  :init
+  (require 'llm-openai)
+  :custom
+  (skiff-providers
+   '(("OpenAI" . (make-llm-openai :key (getenv "OPENAI_API_KEY"))))))
 ```
 
-Credentials must remain outside project files.
+Set credentials outside the repository. Provider entries contain trusted Lisp
+expressions evaluated when selected. Configure options with `M-x
+customize-group RET skiff`.
 
 ## Usage
 
-Run `M-x skiff` and explicitly select a source buffer. Opening makes no
-API request. Compose at the end of the buffer, below the Draft heading.
+Run `M-x skiff`, then `C-c .` to start a conversation. Compose under the User
+heading and send with `C-c RET`. Opening a buffer makes no API request.
 
-- `C-c ! s`: send the draft or a follow-up.
-- `C-c ! a`: approve one pending source read locally.
-- `C-c ! r`: reject one pending source read.
-- `C-c ! n`: send completed tool results in one continuation request.
-- `C-c ! k`: end the conversation and attempt transport cancellation.
+- `C-c RET`: send the conversation at point and stream its response.
+- `C-c /`: cancel the active request, retaining any partial response.
+- `C-c .`: start another conversation.
+- `C-c ,`: select a provider for subsequent requests.
 
-Approval checks source bounds/version and a 16000-character limit.
-Only the selected source buffer's accessible text is available to the tool.
-Approval records results locally; continuation sends them to the provider.
-Failed or cancelled conversations must be replaced with a new conversation.
+H1 headings delimit conversations; H2 headings delimit messages. Roles
+alternate user/assistant by position, regardless of heading titles. Keep an odd
+number of messages before sending; an empty final user message is allowed.
+Message content headings should be H3 or deeper.
 
-## Limitations
+Save with ordinary Emacs file commands. Reopen the file in `markdown-mode` and
+enable `skiff-mode` to resume. Edits to history affect subsequent requests.
 
-The transcript is editable, but edits do not update structured history.
-Transcript protection is deferred. Do not edit across the Draft heading:
-internal markers, not heading text, determine the draft boundary.
+## Options and limitations
 
-No shell execution, file edits, web search, or automatic request loops.
-Persistence, streaming, and editable structured history are deferred.
-Existing chat configurations remain independent and unchanged.
+- `skiff-system-prompt-file`: optional prompt file; nil disables it.
+- `skiff-generate-titles`: enabled by default; generates titles after answers.
+  This makes an extra request and can overwrite manually edited headings.
+- `skiff-message-title-length`: requested title length, not a hard limit.
+- `skiff-normalize-responses`: enabled by default; demotes response headings
+  and fills text when `auto-fill-function` is enabled. Formatting may change.
+
+Each send transmits the selected conversation and configured system prompt.
+Title requests additionally include the completed answer. There is no automatic
+history reduction, token-budget enforcement, or spending cap. Provider charges
+and privacy terms apply; local transcripts may also contain sensitive data.
+
+Only one request sequence may run per buffer. Avoid editing active response
+regions. Maintain document structure manually, especially after cancellation or
+errors. No tool execution, multimodal UI, or automated test suite is currently
+provided.
