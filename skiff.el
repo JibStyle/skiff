@@ -1,248 +1,589 @@
 ;;; skiff.el --- Human-controlled Markdown chat -*- lexical-binding: t; -*-
 
-(require 'cl-lib)
 (require 'llm)
 (require 'markdown-mode)
 
-(defvar skiff-provider nil
-  "LLM provider configured externally.")
+;; Customization
 
-(cl-defstruct skiff--run
-  buffer source provider prompt tool status pending request)
+(defgroup skiff nil
+  "Human-controlled Markdown chat."
+  :group 'applications)
 
-(defvar-local skiff--run nil)
-(defvar-local skiff--output nil)
-(defvar-local skiff--draft nil)
+(defcustom skiff-providers nil
+  "Backend LLM providers."
+  :group 'skiff
+  :type '(alist :key-type string
+		:value-type (sexp :validate llm-standard-provider-p)))
 
-(defvar-keymap skiff-mode-map
-  :doc "Keymap for Skiff minor mode."
-  "C-c ! s" #'skiff-send
-  "C-c ! a" #'skiff-approve
-  "C-c ! r" #'skiff-reject
-  "C-c ! n" #'skiff-continue
-  "C-c ! k" #'skiff-cancel)
+(defcustom skiff-system-prompt-file
+  (expand-file-name "skiff-system-prompt.md" user-emacs-directory)
+  "File containing the system prompt."
+  :group 'skiff
+  :type 'file)
+
+(defun skiff--system-prompt ()
+  "Read system prompt, or return nil if missing or blank."
+  (condition-case nil
+      (with-temp-buffer
+        (insert-file-contents skiff-system-prompt-file)
+        (let ((prompt (string-trim (buffer-string))))
+          (unless (string-empty-p prompt)
+            prompt)))
+    (file-missing nil)))
+
+(defcustom skiff-generate-titles t
+  "Nonnil if LLM should generate message and conversation titles."
+  :group 'skiff
+  :type 'boolean)
+
+(defcustom skiff-message-title-length 60
+  "Max length of generated message titles."
+  :group 'skiff
+  :type 'integer)
+
+(defvar skiff-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c RET") 'skiff-send)
+    (define-key map (kbd "C-c /") 'skiff-cancel)
+    (define-key map (kbd "C-c .") 'skiff-start-conversation)
+    (define-key map (kbd "C-c ,") 'skiff-provider-select)
+    (define-key map (kbd "C-c ;") 'skiff-markdown-code-block-to-buffer)
+    map)
+  "Keymap for `skiff-mode'.")
 
 (define-minor-mode skiff-mode
-  "Compose below the Draft heading; send with \\[skiff-send].
-Approve with \\[skiff-approve], reject with \\[skiff-reject],
-continue with \\[skiff-continue], cancel with \\[skiff-cancel].
+  "Minor mode for LLM interaction in markdown buffer."
+  :lighter " gpt"
+  :group 'skiff)
 
-Displayed transcript edits do not change structured conversation history.
-Transcript protection is not implemented."
-  :lighter " Skiff"
-  :keymap skiff-mode-map)
+;; Commands
 
-(defun skiff--active-p (run)
-  "Whether RUN may accept asynchronous callbacks."
-  (and (buffer-live-p (skiff--run-buffer run))
-       (eq (buffer-local-value 'skiff--run (skiff--run-buffer run))
-           run)
-       (memq (skiff--run-status run) '(running waiting))))
-
-(defun skiff--record (run heading text)
-  "Append HEADING and TEXT to RUN's displayed transcript."
-  (when (buffer-live-p (skiff--run-buffer run))
-    (with-current-buffer (skiff--run-buffer run)
-      (save-excursion
-        (goto-char skiff--output)
-        (insert (format "## %s\n\n%s\n\n" heading text))))))
-
-(defun skiff--offer (run callback reason)
-  "Queue CALLBACK for RUN without extracting source text.
-REASON is untrusted explanatory text supplied by the model."
-  (when (skiff--active-p run)
-    (let ((source (skiff--run-source run)))
-      (if (not (buffer-live-p source))
-          (funcall callback "Source buffer no longer exists.")
-        (let ((entry
-               (with-current-buffer source
-                 (list callback (point-min) (point-max)
-                       (buffer-chars-modified-tick)))))
-          (setf (skiff--run-pending run)
-                (append (skiff--run-pending run) (list entry))
-                (skiff--run-status run) 'waiting)
-          (skiff--record
-           run "Read approval required"
-           (format
-            (concat "Source: %S; accessible positions: %d-%d.\n\n"
-                    "Model reason (untrusted): %s\n\n"
-                    "C-c ! a approves; C-c ! r rejects. "
-                    "Approval records text locally, not remotely.")
-            (buffer-name source) (nth 1 entry) (nth 2 entry)
-            reason))
-          (message "Skiff: waiting for read approval"))))))
-
-(defun skiff--resolve (approve)
-  "Resolve one pending call; APPROVE permits source extraction."
-  (let* ((run skiff--run)
-         (entry (and run (car (skiff--run-pending run))))
-         (result "Denied by user."))
-    (unless (and entry (skiff--active-p run))
-      (user-error "No active approval in this buffer"))
-    (when approve
-      (unless (buffer-live-p (skiff--run-source run))
-        (user-error "Source disappeared; reject instead"))
-      (setq result
-            (with-current-buffer (skiff--run-source run)
-              (unless (equal (cdr entry)
-                             (list (point-min) (point-max)
-                                   (buffer-chars-modified-tick)))
-                (user-error "Source changed; reject instead"))
-              (when (> (- (point-max) (point-min)) 16000)
-                (user-error "Source exceeds 16000 characters; reject"))
-              (buffer-substring-no-properties
-               (point-min) (point-max)))))
-    (setf (skiff--run-pending run)
-          (cdr (skiff--run-pending run)))
-    (skiff--record run "Read decision"
-                   (if approve "Approved locally." "Rejected."))
-    (funcall (car entry) result)))
-
-(defun skiff-approve ()
-  "Approve one pending source read in this conversation."
+(defun skiff ()
+  "Get or create an LLM buffer with persistent mode settings."
   (interactive)
-  (skiff--resolve t))
+  (let* ((existing (get-buffer "*skiff*"))
+         (buffer (or existing (get-buffer-create "*skiff*"))))
+    (display-buffer buffer)
+    (with-current-buffer buffer
+      (unless existing
+        (insert "<!-- -*- mode: markdown; mode: skiff; -*- -->\n\n"))
+      (markdown-mode)
+      (skiff-mode 1))))
 
-(defun skiff-reject ()
-  "Reject one pending source read without extracting its text."
+(defun skiff-start-conversation ()
+  "Start a new conversation."
   (interactive)
-  (skiff--resolve nil))
-
-(defun skiff--fail (run text)
-  "Mark RUN failed and display TEXT."
-  (when (skiff--active-p run)
-    (setf (skiff--run-status run) 'failed
-          (skiff--run-pending run) nil
-          (skiff--run-request run) nil)
-    (skiff--record run "Error" text)
-    (message "Skiff failed; start a new conversation")))
-
-(defun skiff--send-request (run)
-  "Make one API request for RUN, without automatic continuation."
-  (setf (skiff--run-status run) 'running
-        (skiff--run-request run) nil)
-  (message "Skiff: requesting")
-  (condition-case err
-      (let ((request
-             (llm-chat-async
-              (skiff--run-provider run)
-              (skiff--run-prompt run)
-              (lambda (result)
-                (when (skiff--active-p run)
-                  (setf (skiff--run-request run) nil
-                        (skiff--run-status run)
-                        (if (plist-get result :tool-uses)
-                            'ready
-                          'done))
-                  (when-let* ((text (plist-get result :text)))
-                    (skiff--record run "Assistant" text))
-                  (when (plist-get result :tool-uses)
-                    (skiff--record
-                     run "Tool turn complete"
-                     (concat
-                      "Results recorded locally. C-c ! n sends them "
-                      "to the provider; C-c ! k ends the conversation.")))
-                  (message "Skiff: %s" (skiff--run-status run))))
-              (lambda (type text)
-                (skiff--fail run (format "%s: %s" type text)))
-              t)))
-        (when (skiff--active-p run)
-          (setf (skiff--run-request run) request)))
-    (error (skiff--fail run (error-message-string err)))))
+  (let ((marker (make-marker)))
+    (set-marker-insertion-type marker t)
+    (set-marker marker (or (ignore-errors (skiff--conversation-pos-end))
+                           (point)))
+    (skiff--conversation-insert-conversation marker)
+    (skiff--conversation-insert-message-user marker)))
 
 (defun skiff-send ()
-  "Send this conversation's draft to the provider in one request.
-Displayed transcript edits do not alter structured history."
+  "Send buffer contents to LLM and stream results."
   (interactive)
-  (unless (and skiff--run
-               (memq (skiff--run-status skiff--run) '(idle done)))
-    (user-error "Cannot send now; finish the tool turn or start anew"))
-  (let* ((run skiff--run)
-         (text (buffer-substring-no-properties
-                skiff--draft (point-max))))
-    (when (string-match-p "\\`[[:space:]]*\\'" text)
-      (user-error "Draft is empty"))
-    (if (skiff--run-prompt run)
-        (llm-chat-prompt-append-response (skiff--run-prompt run) text)
-      (setf (skiff--run-prompt run)
-            (llm-make-chat-prompt
-             text :tools (list (skiff--run-tool run)))))
-    (delete-region skiff--draft (point-max))
-    (skiff--record run "User" text)
-    (skiff--send-request run)))
-
-(defun skiff-continue ()
-  "Send recorded tool results in one further API request."
-  (interactive)
-  (unless (and skiff--run
-               (eq (skiff--run-status skiff--run) 'ready)
-               (null (skiff--run-pending skiff--run)))
-    (user-error "No completed tool turn to continue"))
-  (skiff--send-request skiff--run))
+  (unless (derived-mode-p 'markdown-mode)
+    (user-error "skiff-mode can only be used with Markdown-derived modes"))
+  (skiff--do-send))
 
 (defun skiff-cancel ()
-  "End this conversation, invalidating callbacks before cancellation."
+  "Cancel pending LLM request."
   (interactive)
-  (when (and skiff--run
-             (not (eq (skiff--run-status skiff--run) 'cancelled)))
-    (let* ((run skiff--run)
-           (request (skiff--run-request run)))
-      (setf (skiff--run-status run) 'cancelled
-            (skiff--run-pending run) nil
-            (skiff--run-request run) nil)
-      (when request
-        (condition-case err
-            (llm-cancel-request request)
-          (error
-           (message "Transport cancellation: %s"
-                    (error-message-string err)))))
-      (message "Skiff ended; use M-x skiff for a new conversation"))))
+  (skiff--do-cancel))
 
-(defun skiff (source)
-  "Open a Markdown conversation using explicitly selected SOURCE.
-Opening makes no API request.  `skiff-send' contacts the provider."
+(defun skiff-provider-select ()
+  "Select LLM provider."
+  (interactive)
+  (let ((keys (mapcar #'car skiff-providers)))
+    (setq skiff--llm-provider-selected
+          (eval (cdr (assoc-string (completing-read "Select model: " keys)
+                                   skiff-providers))))))
+
+(defun skiff-copy-code-as-kill (&optional beg end omit-language)
+  "Copy region BEG to END, or buffer, as a fenced Markdown code block.
+With a prefix argument, omit the language identifier."
   (interactive
-   (list
-    (get-buffer
-     (read-buffer "Skiff source buffer: " (current-buffer) t))))
-  (unless skiff-provider
-    (user-error "Configure skiff-provider before starting a chat"))
-  (unless (buffer-live-p source)
-    (user-error "Source must be a live buffer"))
-  (let* ((buffer (generate-new-buffer "*skiff*"))
-         (run (make-skiff--run
-               :buffer buffer :source source
-               :provider skiff-provider :status 'idle)))
-    (setf (skiff--run-tool run)
-          (llm-make-tool
-           :name "read_selected_buffer"
-           :description "Read the selected buffer after human approval."
-           :args '((:name "reason" :type string
-                    :description "Why this read is needed"))
-           :async t
-           :function (lambda (callback reason)
-                       (skiff--offer run callback reason))))
+   (list (when (use-region-p) (region-beginning))
+         (when (use-region-p) (region-end))
+         current-prefix-arg))
+  (skiff--copy-markdown-as-kill
+   beg end
+   (lambda (content)
+     (skiff--markdown-code-block content omit-language))
+   "a fenced code block"))
+
+(defun skiff-copy-preformatted-as-kill (&optional beg end)
+  "Copy region BEG to END, or buffer, as an indented Markdown code block."
+  (interactive
+   (when (use-region-p)
+     (list (region-beginning) (region-end))))
+  (skiff--copy-markdown-as-kill
+   beg end
+   (lambda (content)
+     (skiff--markdown-prefix-lines "    " content))
+   "an indented code block"))
+
+(defun skiff-copy-quote-as-kill (&optional beg end)
+  "Copy region BEG to END, or buffer, as a Markdown blockquote."
+  (interactive
+   (when (use-region-p)
+     (list (region-beginning) (region-end))))
+  (skiff--copy-markdown-as-kill
+   beg end
+   (lambda (content)
+     (skiff--markdown-prefix-lines "> " content))
+   "a blockquote"))
+
+(defun skiff-markdown-code-block-to-buffer ()
+  "Display the fenced code block at point in a new buffer.
+Choose its major mode from the fence's language label."
+  (interactive)
+  (let* ((bounds (markdown-code-block-at-point))
+         language
+         (text
+          (save-excursion
+            (unless bounds
+              (user-error "No code block at point"))
+            (goto-char (car bounds))
+            (beginning-of-line)
+            (unless (looking-at
+                     "[ \t]*\\(`\\{3,\\}\\|~\\{3,\\}\\)\\([^\n]*\\)$")
+              (user-error "Expected a fenced code block"))
+            (let* ((fence (match-string-no-properties 1))
+                   (info (match-string-no-properties 2))
+                   (closing
+                    (format "^[ \t]*%c\\{%d,\\}[ \t]*$"
+                            (aref fence 0) (length fence))))
+              (setq language (car (split-string info)))
+              (forward-line 1)
+              (let ((start (point)))
+                (unless (re-search-forward closing (cadr bounds) t)
+                  (user-error "No closing fence found"))
+                (buffer-substring-no-properties
+                 start (line-beginning-position))))))
+         (mode (or (and language (markdown-get-lang-mode language))
+                   #'fundamental-mode))
+         (buffer (generate-new-buffer
+                  (format "*Markdown Code: %s*"
+                          (or language "plain")))))
     (with-current-buffer buffer
-      (markdown-mode)
-      (skiff-mode 1)
-      (setq-local skiff--run run)
-      (insert
-       (format
-        (concat "# Skiff\n\nSource: %S\n\n"
-                "Send: C-c ! s; approve/reject: C-c ! a / C-c ! r;\n"
-                "continue: C-c ! n; end: C-c ! k.\n\n"
-                "Transcript edits do not update conversation history.\n\n")
-        (buffer-name source)))
-      ;; Keep this marker before the heading during initialization.
-      (setq-local skiff--output (copy-marker (point)))
-      (insert "## Draft\n\n")
-      ;; Later transcript insertions advance the output marker.
-      (set-marker-insertion-type skiff--output t)
-      ;; Draft typing must not advance the draft's starting boundary.
-      (setq-local skiff--draft (copy-marker (point)))
-      (add-hook 'kill-buffer-hook #'skiff-cancel nil t)
-      (set-buffer-modified-p nil))
+      (insert text)
+      (funcall mode)
+      (goto-char (point-min))
+      (set-buffer-modified-p nil)
+      (read-only-mode 1))
     (pop-to-buffer buffer)))
+
+;; Markdown
+
+(defun skiff--markdown-up-to-level (level)
+  "Move up to heading at LEVEL."
+  (markdown-back-to-heading t)
+  (while (/= level (markdown-outline-level))
+    (markdown-up-heading 1))
+  (point))
+
+(defun skiff--markdown-forward-to-level (level)
+  "Move forward to heading at LEVEL."
+  (markdown-back-to-heading t)
+  (or (and (markdown-next-heading) (markdown-heading-at-point))
+      (error "No following heading."))
+  (while (/= level (markdown-outline-level))
+    (or (and (markdown-next-heading) (markdown-heading-at-point))
+        (error "No following heading.")))
+  (point))
+
+(defun skiff--markdown-demote-subtrees-to-level (level beg end)
+  "Demote subtrees between BEG and END if they were above LEVEL."
+  (with-restriction beg end
+    (goto-char (point-min))
+    (unless (markdown-heading-at-point)
+      (markdown-next-heading))
+    (while (< (point) (point-max)) ; markdown-heading-at-point unreliable
+      (let ((diff (- level (markdown-outline-level))))
+        (while (> diff 0) (markdown-demote-subtree) (setq diff (1- diff))))
+      (markdown-next-heading))))
+
+(defun skiff--markdown-set-header (level text)
+  "Create or update header at LEVEL with TEXT."
+  (cond
+   ((thing-at-point-looking-at markdown-regex-header-atx)
+    (delete-region (match-beginning 0) (match-end 0)))
+   ((thing-at-point-looking-at markdown-regex-header-setext)
+    (delete-region (match-beginning 0) (match-end 0))))
+  (markdown-insert-header level text))
+
+(defun skiff--markdown-code-language-at-point ()
+  "Return the enclosing code block's language without moving point."
+  (save-excursion
+    (save-match-data
+      (let ((language
+             (cond
+              ((derived-mode-p 'markdown-mode)
+               (when (markdown-code-block-at-point-p)
+                 (markdown-code-block-lang)))
+              ((derived-mode-p 'org-mode)
+               (require 'ob-core)
+               (when (org-in-src-block-p t)
+                 (car (org-babel-get-src-block-info 'light)))))))
+        (when (and (stringp language)
+                   (not (string-empty-p (string-trim language))))
+          (string-trim language))))))
+
+(defun skiff--markdown-gfm-language (&optional mode)
+  "Guess a GFM language identifier.
+Prefer the enclosing code block's language.  Otherwise use MODE,
+defaulting to `major-mode'."
+  (or
+   (skiff--markdown-code-language-at-point)
+   (let* ((mode (or mode major-mode))
+          (base (intern
+                 (replace-regexp-in-string
+                  "-ts-mode\\'" "-mode" (symbol-name mode))))
+          (aliases '((emacs-lisp-mode . "elisp")
+                     (lisp-interaction-mode . "elisp")
+                     (c++-mode . "cpp")
+                     (js2-mode . "javascript")
+                     (js3-mode . "javascript")
+                     (rjsx-mode . "jsx")
+                     (js-json-mode . "json")
+                     (sh-mode . "bash")
+                     (shell-script-mode . "bash")
+                     (shell-mode . "console")
+                     (eshell-mode . "console"))))
+     (or (alist-get base aliases)
+         (and (boundp 'markdown-code-lang-modes)
+              (or (car (rassq mode markdown-code-lang-modes))
+                  (car (rassq base markdown-code-lang-modes))))
+         (string-remove-suffix "-mode" (symbol-name base))))))
+
+(defun skiff--copy-markdown-as-kill (beg end formatter description)
+  "Copy BEG to END, or accessible buffer, using FORMATTER.
+DESCRIPTION names the formatting in the confirmation message."
+  (let* ((regionp (and beg end))
+         (content
+          (buffer-substring-no-properties
+           (if regionp beg (point-min))
+           (if regionp end (point-max))))
+         (result
+          (concat
+           (unless regionp
+             (concat "### `" (buffer-name) "`\n\n"))
+           (funcall formatter content))))
+    (kill-new result)
+    (deactivate-mark)
+    (message "Copied %s as %s (%d characters)"
+             (if regionp "region" "buffer")
+             description
+             (length result))))
+
+(defun skiff--markdown-code-block (content &optional omit-language)
+  "Wrap CONTENT in a fenced code block.
+When OMIT-LANGUAGE is non-nil, omit the language identifier."
+  (let ((fence-length 3)
+        (start 0))
+    (save-match-data
+      (while (string-match "`+" content start)
+        (setq fence-length
+              (max fence-length
+                   (1+ (- (match-end 0) (match-beginning 0))))
+              start (match-end 0))))
+    (let ((fence (make-string fence-length ?`)))
+      (concat fence
+              (unless omit-language
+                (skiff--markdown-gfm-language))
+              "\n"
+              content
+              (unless (string-suffix-p "\n" content) "\n")
+              fence "\n"))))
+
+(defun skiff--markdown-prefix-lines (prefix content)
+  "Prefix every line of CONTENT with PREFIX, ending with a newline."
+  (concat
+   (mapconcat
+    (lambda (line) (concat prefix line))
+    (split-string (string-remove-suffix "\n" content) "\n" nil)
+    "\n")
+   "\n"))
+
+;; Conversation Parsing
+
+(defun skiff--conversation-pos-start ()
+  "Get location of conversation start."
+  (save-mark-and-excursion
+    (skiff--markdown-up-to-level 1)
+    (point)))
+
+(defun skiff--conversation-pos-end ()
+  "Get location of conversation end."
+  (save-mark-and-excursion
+    (skiff--markdown-up-to-level 1)
+    (or (ignore-errors (markdown-forward-same-level 1))
+        (goto-char (point-max)))
+    (point)))
+
+(defun skiff--conversation-pos-message-next ()
+  "Get location of next message."
+  (save-mark-and-excursion
+    (with-restriction
+        (skiff--conversation-pos-start)
+        (skiff--conversation-pos-end)
+      (ignore-errors (skiff--markdown-up-to-level 2))
+      (and (ignore-errors (skiff--markdown-forward-to-level 2))
+           (point)))))
+
+(defun skiff--conversation-get-message ()
+  "Get message at point."
+  (save-mark-and-excursion
+    (let* ((beg (save-excursion
+                  (skiff--markdown-up-to-level 2)
+                  (forward-line 1)
+                  (skip-chars-forward " \t\r\n")
+                  (point)))
+           (end (save-excursion
+                  (skiff--markdown-up-to-level 2)
+                  (goto-char (or (skiff--conversation-pos-message-next)
+                                 (skiff--conversation-pos-end)))
+                  (skip-chars-backward " \t\r\n" beg)
+                  (point))))
+      (buffer-substring-no-properties beg end))))
+
+(defun skiff--conversation-get-messages ()
+  "Get messages from current buffer."
+  (save-mark-and-excursion
+    (goto-char (skiff--conversation-pos-start))
+    (let ((messages '())
+          (message-pos (skiff--conversation-pos-message-next)))
+      (while message-pos
+        (goto-char message-pos)
+        (push (skiff--conversation-get-message) messages)
+        (setq message-pos (skiff--conversation-pos-message-next)))
+      (reverse messages))))
+
+(defun skiff--conversation-ensure-two-newlines ()
+  "Ensure there are two newlines around point."
+  (delete-all-space)
+  (insert "\n\n"))
+
+(defun skiff--conversation-ensure-four-newlines ()
+  "Ensure there are four newlines around point, with point in the middle."
+  (delete-all-space)
+  (insert "\n\n")
+  (save-excursion
+    (insert "\n\n")))
+
+(defun skiff--conversation-ensure-content-levels (beg end)
+  "Ensure markdown headings between BEG and END are below proper level."
+  (skiff--markdown-demote-subtrees-to-level 3 beg end))
+
+(defun skiff--conversation-insert-conversation (pos)
+  "Insert new conversation header at POS."
+  (goto-char pos)
+  (markdown-insert-header 1 "Conversation")
+  (skiff--conversation-ensure-two-newlines))
+
+(defun skiff--conversation-insert-message-user (pos)
+  "Insert new user message at POS."
+  (goto-char pos)
+  (markdown-insert-header 2 "User")
+  (skiff--conversation-ensure-two-newlines))
+
+(defun skiff--conversation-insert-message-assistant (pos)
+  "Insert new assistant message at POS."
+  (goto-char pos)
+  (markdown-insert-header 2 "Assistant")
+  (skiff--conversation-ensure-four-newlines))
+
+;; LLM interaction
+
+(defvar-local skiff--llm-provider-selected nil
+  "LLM provider selected by user.")
+
+(defun skiff--llm-provider ()
+  "Get selected LLM provider, or first in list if none selected."
+  (unless skiff--llm-provider-selected
+    (setq skiff--llm-provider-selected
+          (eval (cdr (nth 0 skiff-providers)))))
+  skiff--llm-provider-selected)
+
+(defun skiff--llm-send (messages buffer point callback)
+  "Send MESSAGES in BUFFER at POINT with CALLBACK."
+  (llm-chat-streaming-to-point
+   (skiff--llm-provider)
+   (llm-make-chat-prompt messages :context (skiff--system-prompt))
+   buffer
+   point
+   callback))
+
+(defun skiff--llm-send-title-request (messages callback)
+  "Request title for MESSAGES in BUFFER at POINT with CALLBACK."
+  (llm-chat-async
+   (skiff--llm-provider)
+   (llm-make-chat-prompt
+    messages
+    :context (skiff--system-prompt)
+    :response-format (skiff--llm-title-response-format))
+   callback
+   (lambda (_ msg) (error "Error calling the LLM: %s" msg))))
+
+(defun skiff--llm-title-response-format ()
+  "Generate response format for generating message titles."
+  `(
+    :type "object"
+    :properties (
+                 :conversation-title
+                 (
+                  :type "string" :maxlength ,skiff-message-title-length
+                  :description "Summary of entire conversation")
+                 :assistant-title
+                 (
+                  :type "string" :maxlength ,skiff-message-title-length
+                  :description "Summary of assistant message")
+                 :user-title
+                 (
+                  :type "string" :maxlength ,skiff-message-title-length
+                  :description "Summary of user message"))
+    :required
+    ["conversation-title" "assistant-title" "user-title"]))
+
+;; Request Handling
+
+(defvar-local skiff--request-conversation-start (make-marker)
+  "Position where conversation for request starts.")
+
+(defvar-local skiff--request-conversation-end
+    (let ((marker  (make-marker)))
+      (set-marker-insertion-type marker t)
+      marker)
+  "Position where conversation for request ends.")
+
+(defvar-local skiff--request-messages '()
+  "Messages for request.")
+
+(defvar-local skiff--request-assistant-start (make-marker)
+  "Position where assistant message content for request starts.")
+
+(defvar-local skiff--request nil
+  "Request in progress to LLM.")
+
+(defun skiff--do-send ()
+  "Send request to LLM."
+  (when skiff--request
+    (user-error "Another pending LLM request in progress."))
+  (set-marker skiff--request-conversation-start
+              (skiff--conversation-pos-start))
+  (set-marker skiff--request-conversation-end
+              (skiff--conversation-pos-end))
+  (setq skiff--request-messages (skiff--conversation-get-messages))
+  (save-excursion
+    (goto-char skiff--request-conversation-end)
+    (skiff--conversation-insert-message-assistant
+     skiff--request-conversation-end)
+    (set-marker skiff--request-assistant-start (point))
+    (if skiff-generate-titles
+        (skiff--do-request-titles)
+      (skiff--do-request-message))))
+
+(defun skiff--do-request-titles ()
+  "Send request for message and conversation titles."
+  (setq
+   skiff--request
+   (skiff--llm-send-title-request
+    skiff--request-messages
+    (lambda (json-string)
+      (let* ((json (json-read-from-string json-string))
+             (conversation-title (assoc-default 'conversation-title json))
+             (user-title (assoc-default 'user-title json))
+             (assistant-title (assoc-default 'assistant-title json)))
+        (save-excursion
+          (goto-char skiff--request-conversation-start)
+          (skiff--markdown-set-header 1 conversation-title)
+          (goto-char skiff--request-assistant-start)
+          (markdown-back-to-heading t)
+          (skiff--markdown-set-header 2 assistant-title)
+          (goto-char skiff--request-assistant-start)
+          (markdown-backward-same-level 1)
+          (skiff--markdown-set-header 2 user-title))
+        (skiff--do-request-message))))))
+
+(defun skiff--do-request-message ()
+  "Send request for assistant response message."
+  (setq
+   skiff--request
+   (skiff--llm-send
+    skiff--request-messages
+    (current-buffer)
+    skiff--request-assistant-start
+    (lambda ()
+      (setq skiff--request nil)
+      (save-excursion
+        (skiff--conversation-ensure-content-levels
+         skiff--request-assistant-start
+         skiff--request-conversation-end)
+        (goto-char skiff--request-conversation-end)
+        (skiff--conversation-insert-message-user
+         skiff--request-conversation-end)
+        (when auto-fill-function
+          (fill-region skiff--request-assistant-start
+                       skiff--request-conversation-end)
+          (delete-trailing-whitespace skiff--request-assistant-start
+                                      skiff--request-conversation-end)
+          (skiff--fix-list-fill-code-block
+           skiff--request-assistant-start
+           skiff--request-conversation-end)
+          (font-lock-flush
+           skiff--request-assistant-start
+           skiff--request-conversation-end)
+          (font-lock-ensure
+           skiff--request-assistant-start
+           skiff--request-conversation-end))
+        (save-excursion
+          (goto-char skiff--request-conversation-end)
+          (let ((skiff--request-cursor (point)))
+            (while (> (point) skiff--request-assistant-start)
+              (setq skiff--request-cursor (point))
+              (when (markdown-table-at-point-p)
+                (markdown-table-align))
+              (markdown-backward-block)))))))))
+
+(defun skiff--do-cancel ()
+  "Cancel LLM request in progress."
+  (if skiff--request
+      (progn
+        ;; TODO: Remove hack
+        ;;
+        ;; There is a bug in plz.el where current buffer is killed by a timer
+        ;; after canceling a request. We work around it by switching to a temp
+        ;; buffer which will be killed by the bug.
+        (llm-cancel-request skiff--request)
+        (setq skiff--request nil)
+        (switch-to-buffer (generate-new-buffer "*skiff--temp*"))
+        (message "Request cancelled."))
+    (user-error "No LLM request in progress.")))
+
+;; Misc
+
+(defun skiff--fix-list-fill-code-block (beg end)
+  "Fix list item fill when followed by code block between BEG and END."
+  (with-restriction beg end
+    (save-excursion
+      (goto-char (point-min))
+      (atomic-change-group
+        (while (re-search-forward "\n *```.*\n" nil t)
+          (goto-char (match-beginning 0))
+          (save-excursion
+            (save-match-data
+              (insert ?\n)
+              (forward-char -1)
+              (fill-paragraph)
+              (delete-char 1)))
+          (goto-char (match-end 0))
+          (save-excursion
+            (save-match-data
+              (insert ?\n)
+              (fill-paragraph)
+              (delete-char -1))))))))
 
 (provide 'skiff)
 ;;; skiff.el ends here
