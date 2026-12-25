@@ -291,7 +291,7 @@ DESCRIPTION names the formatting in the confirmation message."
            (funcall formatter content))))
     (kill-new result)
     (deactivate-mark)
-    (message "Copied %s as %s (%d characters)"
+    (message "Skiff: copied %s as %s (%d characters)"
              (if regionp "region" "buffer")
              description
              (length result))))
@@ -389,16 +389,21 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
       (buffer-substring-no-properties beg end))))
 
 (defun skiff--conversation-get-messages ()
-  "Get messages from current buffer."
-  (save-mark-and-excursion
-    (goto-char (skiff--conversation-pos-start))
-    (let ((messages '())
-          (message-pos (skiff--conversation-pos-message-next)))
-      (while message-pos
-        (goto-char message-pos)
-        (push (skiff--conversation-get-message) messages)
-        (setq message-pos (skiff--conversation-pos-message-next)))
-      (reverse messages))))
+  "Get messages from current buffer, reporting progress."
+  (let ((progress
+         (make-progress-reporter "Skiff: collecting messages...")))
+    (redisplay)
+    (save-mark-and-excursion
+      (goto-char (skiff--conversation-pos-start))
+      (let ((messages '())
+            (message-pos (skiff--conversation-pos-message-next)))
+        (while message-pos
+          (goto-char message-pos)
+          (push (skiff--conversation-get-message) messages)
+          (progress-reporter-update progress)
+          (setq message-pos (skiff--conversation-pos-message-next)))
+        (prog1 (nreverse messages)
+          (progress-reporter-done progress))))))
 
 (defun skiff--conversation-ensure-two-newlines ()
   "Ensure there are two newlines around point."
@@ -612,6 +617,7 @@ Do not enforce title length."
 
 (defun skiff--do-request-titles ()
   "Generate titles for the completed exchange."
+  (skiff--request-progress "generating titles...")
   (skiff--request-launch
    (lambda ()
      (skiff--llm-send-title-request
@@ -622,13 +628,15 @@ Do not enforce title length."
               (apply #'skiff--conversation-set-titles
                      (skiff--llm-parse-titles json-string))
               (setq skiff--request-token nil
-                    skiff--request nil))
+                    skiff--request nil)
+              (skiff--request-progress "done."))
           (error
            (skiff--request-fail (car err)
                                 (error-message-string err)))))))))
 
 (defun skiff--do-request-message ()
   "Send request for assistant response message."
+  (skiff--request-progress "requesting assistant response...")
   (skiff--request-launch
    (lambda ()
      (skiff--llm-send
@@ -637,10 +645,12 @@ Do not enforce title length."
       skiff--request-assistant-start
       (lambda ()
         (when skiff-normalize-responses
+          (skiff--request-progress "normalizing response...")
           (skiff--conversation-normalize
            skiff--request-assistant-start
            skiff--request-conversation-end))
         (when skiff-generate-titles
+          (skiff--request-progress "preparing title request...")
           (setq skiff--request-messages
                 (append
                  skiff--request-messages
@@ -656,7 +666,8 @@ Do not enforce title length."
             (progn
               (setq skiff--request-token (make-symbol "skiff-request"))
               (skiff--do-request-titles))
-          (setq skiff--request-token nil)))))))
+          (setq skiff--request-token nil)
+          (skiff--request-progress "done.")))))))
 
 (defun skiff--do-cancel ()
   "Cancel the active request, ignoring subsequent callbacks."
@@ -685,6 +696,11 @@ Do not enforce title length."
            (message "Skiff: callbacks disabled; cancellation failed: %s"
                     (error-message-string err))))
       (message "Skiff: request cancelled."))))
+
+(defun skiff--request-progress (text)
+  "Display request progress TEXT before continuing work."
+  (message "Skiff: %s" text)
+  (redisplay))
 
 (provide 'skiff)
 ;;; skiff.el ends here
