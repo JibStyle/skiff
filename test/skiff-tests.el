@@ -207,3 +207,134 @@
         (should-not skiff--request-token)
         (should-not skiff--request)
         (should-not skiff--usage)))))
+
+(ert-deftest skiff-usage-send-lifecycle ()
+  (dolist (scenario '(answer titles title-error disabled))
+    (with-temp-buffer
+      (markdown-mode)
+      (insert "# Conversation\n\n## User\n\nhi\n")
+      (syntax-propertize (point-max))
+      (should (equal (skiff--conversation-get-messages) '("hi")))
+      (let ((skiff-log-usage (not (eq scenario 'disabled)))
+            (skiff-generate-titles
+             (memq scenario '(titles title-error)))
+            (skiff-normalize-responses nil)
+            (inhibit-message t)
+            (message-log-max nil)
+            answer-success title-success title-error)
+        (cl-letf
+            (((symbol-function 'skiff--llm-provider)
+              (lambda () 'test-provider))
+             ((symbol-function 'skiff--llm-context)
+              (lambda () nil))
+             ((symbol-function 'llm-chat-streaming)
+              (lambda (_provider _prompt _partial success _error
+                                 &optional multi-output)
+                (should (eq multi-output skiff-log-usage))
+                (setq answer-success success)
+                'answer-handle))
+             ((symbol-function 'llm-chat-async)
+              (lambda (_provider _prompt success error-callback
+                                 &optional multi-output)
+                (should multi-output)
+                (setq title-success success
+                      title-error error-callback)
+                'title-handle)))
+          (skiff--do-send)
+          (should skiff--request-token)
+          (should (eq skiff--request 'answer-handle))
+          (should (eq (not (null skiff--usage)) skiff-log-usage))
+          (funcall answer-success
+                   (if skiff-log-usage
+                       '(:text "Hello" :input-tokens 10 :output-tokens 2)
+                     "Hello"))
+          (syntax-propertize (point-max))
+          (should (equal (skiff--conversation-get-messages)
+                         '("hi" "Hello" "")))
+          (if skiff-generate-titles
+              (progn
+                (should skiff--request-token)
+                (should (eq skiff--request 'title-handle))
+                (let ((records (plist-get skiff--usage :records))
+                      (current (plist-get skiff--usage :current)))
+                  (should (= (length records) 1))
+                  (should (eq (plist-get (car records) :kind) 'answer))
+                  (should (eq (plist-get current :kind) 'titles)))
+                (if (eq scenario 'title-error)
+                    (funcall title-error 'test-error "Title failure")
+                  (funcall
+                   title-success
+                   (list
+                    :text
+                    (concat "{\"conversation-title\":\"Greeting\","
+                            "\"user-title\":\"Hello\","
+                            "\"assistant-title\":\"Reply\"}")
+                    :input-tokens 20 :output-tokens 8))
+                  (goto-char (point-min))
+                  (should (equal (thing-at-point 'line t)
+                                 "# Greeting\n"))))
+            (should-not title-success))
+          (should-not skiff--request-token)
+          (should-not skiff--request)
+          (should-not skiff--usage))))))
+
+(ert-deftest skiff-usage-cancel-and-resend ()
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "# Conversation\n\n## User\n\nhi\n")
+    (syntax-propertize (point-max))
+    (should (equal (skiff--conversation-get-messages) '("hi")))
+    (let ((skiff-log-usage t)
+          (skiff-generate-titles nil)
+          (skiff-normalize-responses nil)
+          (inhibit-message t)
+          (message-log-max nil)
+          partial success old-partial old-success cancelled)
+      (cl-letf
+          (((symbol-function 'skiff--llm-provider)
+            (lambda () 'test-provider))
+           ((symbol-function 'skiff--llm-context)
+            (lambda () nil))
+           ((symbol-function 'llm-chat-streaming)
+            (lambda (_provider _prompt partial-cb success-cb _error
+                               &optional multi-output)
+              (should multi-output)
+              (setq partial partial-cb
+                    success success-cb)
+              'test-handle))
+           ((symbol-function 'llm-cancel-request)
+            (lambda (handle) (setq cancelled handle))))
+        (skiff--do-send)
+        (setq old-partial partial
+              old-success success)
+        (funcall partial '(:text "Partial" :input-tokens 10))
+        (skiff--do-cancel)
+        (should (eq cancelled 'test-handle))
+        (should-not skiff--request-token)
+        (should-not skiff--request)
+        (should-not skiff--usage)
+        ;; Simulate manual transcript repair after cancellation.
+        (erase-buffer)
+        (insert "# Conversation\n\n## User\n\nTry again\n")
+        (syntax-propertize (point-max))
+        (should (equal (skiff--conversation-get-messages) '("Try again")))
+        (skiff--do-send)
+        (let ((token skiff--request-token)
+              (text (buffer-string)))
+          (funcall old-partial
+                   '(:text "Stale" :input-tokens 999))
+          (funcall old-success
+                   '(:text "Stale final" :output-tokens 999))
+          (should (eq token skiff--request-token))
+          (should (equal text (buffer-string)))
+          (should-not
+           (plist-get (plist-get skiff--usage :current)
+                      :input-tokens)))
+        (funcall success
+                 '(:text "Fresh" :input-tokens 4 :output-tokens 1))
+        (syntax-propertize (point-max))
+        (should (equal (skiff--conversation-get-messages)
+                       '("Try again" "Fresh" "")))
+        (should-not skiff--request-token)
+        (should-not skiff--request)
+        (should-not skiff--usage)))))
