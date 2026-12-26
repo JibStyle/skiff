@@ -496,8 +496,28 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
               prompt)))
       (file-missing nil))))
 
-(defun skiff--llm-send (messages buffer point callback)
-  "Send MESSAGES and stream into BUFFER at POINT, then call CALLBACK."
+(defun skiff--llm-response-callback (callback &optional usage-callback)
+  "Wrap CALLBACK for the active request and optional usage reporting.
+When USAGE-CALLBACK is non-nil, expect an llm multi-output plist.
+Call USAGE-CALLBACK with accumulated input and output token counts,
+either of which may be nil.  Then call CALLBACK with the text.
+When USAGE-CALLBACK is nil, pass the ordinary response to CALLBACK."
+  (skiff--request-callback
+   (lambda (response)
+     (if usage-callback
+         (progn
+           (funcall usage-callback
+                    (plist-get response :input-tokens)
+                    (plist-get response :output-tokens))
+           (funcall callback (or (plist-get response :text) "")))
+       (funcall callback response)))))
+
+(defun skiff--llm-send
+    (messages buffer point callback &optional usage-callback)
+  "Send MESSAGES and stream into BUFFER at POINT, then call CALLBACK.
+Optional USAGE-CALLBACK receives accumulated input and output token
+counts on each update and completion.  Missing counts are nil.
+USAGE-CALLBACK must not signal an error."
   (with-current-buffer buffer
     (let* ((start (copy-marker point))
            (end (copy-marker point t))
@@ -510,15 +530,21 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
       (llm-chat-streaming
        (skiff--llm-provider)
        (llm-make-chat-prompt messages :context (skiff--llm-context))
-       (skiff--request-callback insert-text)
-       (skiff--request-callback
+       (skiff--llm-response-callback insert-text usage-callback)
+       (skiff--llm-response-callback
         (lambda (text)
           (funcall insert-text text)
-          (funcall callback)))
-       (skiff--request-callback #'skiff--request-fail)))))
+          (funcall callback))
+        usage-callback)
+       (skiff--request-callback #'skiff--request-fail)
+       (and usage-callback t)))))
 
-(defun skiff--llm-send-title-request (messages callback)
-  "Generate titles for completed MESSAGES, then call CALLBACK."
+(defun skiff--llm-send-title-request
+    (messages callback &optional usage-callback)
+  "Generate titles for completed MESSAGES, then call CALLBACK.
+Optional USAGE-CALLBACK receives input and output token counts
+before CALLBACK runs.  Missing counts are nil.
+USAGE-CALLBACK must not signal an error."
   (llm-chat-async
    (skiff--llm-provider)
    (llm-make-chat-prompt
@@ -537,8 +563,9 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
       "Use nonblank, single-line plain text without Markdown formatting.")
      skiff-message-title-length)
     :response-format (skiff--llm-title-response-format))
-   (skiff--request-callback callback)
-   (skiff--request-callback #'skiff--request-fail)))
+   (skiff--llm-response-callback callback usage-callback)
+   (skiff--request-callback #'skiff--request-fail)
+   (and usage-callback t)))
 
 (defun skiff--llm-title-response-format ()
   "Return the JSON schema for generated titles."
