@@ -1101,7 +1101,16 @@ Do not save the buffer's file."
                  (replacement
                   (if (or log (string-empty-p rendered))
                       rendered
-                    (concat "\n" rendered "\n"))))
+                    (concat
+                     (save-excursion
+                       (goto-char begin)
+                       (if (and (= (forward-line -1) 0)
+                                (string-blank-p
+                                 (buffer-substring-no-properties
+                                  (line-beginning-position) (line-end-position))))
+                           ""
+                         "\n"))
+                     rendered "\n"))))
             (atomic-change-group
               (delete-region begin end)
               (goto-char begin)
