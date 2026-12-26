@@ -138,3 +138,72 @@
         (should (equal counts (when enabled '(20 8))))
         (should (equal (nreverse events)
                        (if enabled '(usage text) '(text))))))))
+
+(ert-deftest skiff-usage-disabled ()
+  (with-temp-buffer
+    (let ((skiff-log-usage nil))
+      (skiff--usage-begin)
+      (skiff--usage-start 'answer)
+      (skiff--usage-update 10 2)
+      (skiff--usage-finish 'completed)
+      (should-not skiff--usage)
+      (should-not (skiff--usage-summary)))))
+
+(ert-deftest skiff-usage-counts-and-sequence ()
+  (with-temp-buffer
+    (let ((skiff-log-usage t)
+          (inhibit-message t)
+          (message-log-max nil))
+      (skiff--usage-begin)
+      ;; Changing the option does not affect this sequence.
+      (setq skiff-log-usage nil)
+      (skiff--usage-start 'answer)
+      (skiff--usage-update 10 0)
+      (should
+       (equal (plist-get (plist-get skiff--usage :current)
+                         :output-tokens)
+              0))
+      (skiff--usage-update nil 3)
+      (skiff--usage-update -1 1.5)
+      (skiff--usage-finish 'completed)
+      (let ((record (car (plist-get skiff--usage :records))))
+        (should (equal (plist-get record :input-tokens) 10))
+        (should (equal (plist-get record :output-tokens) 3))
+        (should (= (skiff--usage-total record) 13))
+        (should (>= (plist-get record :elapsed-seconds) 0)))
+      (skiff--usage-start 'titles)
+      (skiff--usage-update 4 nil)
+      (skiff--usage-finish 'completed)
+      (should (= (length (plist-get skiff--usage :records)) 2))
+      (should
+       (string-match-p
+        (regexp-quote "known total: 13 tokens")
+        (skiff--usage-summary)))
+      (skiff--request-progress "done." t)
+      (should-not skiff--usage))))
+
+(ert-deftest skiff-usage-failure-and-cancellation ()
+  (dolist (outcome '(failed cancelled))
+    (with-temp-buffer
+      (let ((skiff-log-usage t)
+            (skiff--request-token (make-symbol "request"))
+            report)
+        (skiff--usage-begin)
+        (skiff--usage-start 'answer)
+        (skiff--usage-update 10 nil)
+        (cl-letf (((symbol-function 'message)
+                   (lambda (format-string &rest args)
+                     (setq report (apply #'format format-string args)))))
+          (if (eq outcome 'failed)
+              (skiff--request-fail 'test-error "Test failure")
+            ;; No handle: cancellation must still settle and clear.
+            (skiff--do-cancel)))
+        (should
+         (string-match-p
+          (regexp-quote
+           (format "answer %s: 10 in / ? out / ? total tokens"
+                   outcome))
+          report))
+        (should-not skiff--request-token)
+        (should-not skiff--request)
+        (should-not skiff--usage)))))

@@ -37,6 +37,16 @@
   :group 'skiff
   :type 'boolean)
 
+(defcustom skiff-log-usage nil
+  "Whether to collect and report provider-reported API token usage.
+The value is captured when a send sequence begins.  Answer and title
+requests are accounted for separately.  Missing usage is not zero.
+
+Currently this reports through progress messages only.  Persistent
+transcript logging is not implemented yet."
+  :group 'skiff
+  :type 'boolean)
+
 ;;;; Mode and Keymap
 
 (defvar skiff-mode-map
@@ -596,6 +606,91 @@ Do not enforce title length."
         (error "Expected three nonblank, single-line titles")))
     titles))
 
+;;;; Usage Accounting
+
+(defvar-local skiff--usage nil
+  "Temporary usage accounting for the active send sequence.")
+
+(defun skiff--usage-begin ()
+  "Initialize accounting using the current logging preference."
+  (setq skiff--usage
+        (when skiff-log-usage
+          (list :current nil :records nil))))
+
+(defun skiff--usage-start (kind)
+  "Begin accounting for an API call of KIND."
+  (ignore-errors
+    (when skiff--usage
+      (setf (plist-get skiff--usage :current)
+            (list :kind kind
+                  :started (current-time)
+                  :finished nil
+                  :elapsed-seconds nil
+                  :outcome nil
+                  :input-tokens nil
+                  :output-tokens nil)))))
+
+(defun skiff--usage-update (input output)
+  "Retain valid accumulated INPUT and OUTPUT token counts.
+Missing or invalid values do not erase previously captured counts."
+  (ignore-errors
+    (when-let* ((record (plist-get skiff--usage :current)))
+      (when (and (integerp input) (>= input 0))
+        (setf (plist-get record :input-tokens) input))
+      (when (and (integerp output) (>= output 0))
+        (setf (plist-get record :output-tokens) output)))))
+
+(defun skiff--usage-finish (outcome)
+  "Settle the current API call with OUTCOME, if one exists."
+  (ignore-errors
+    (when-let* ((record (plist-get skiff--usage :current)))
+      (let ((finished (current-time)))
+        (setf (plist-get record :finished) finished
+              (plist-get record :elapsed-seconds)
+              (max 0.0
+                   (float-time
+                    (time-subtract finished
+                                   (plist-get record :started))))
+              (plist-get record :outcome) outcome)
+        (push record (plist-get skiff--usage :records))
+        (setf (plist-get skiff--usage :current) nil)))))
+
+(defun skiff--usage-total (record)
+  "Return calculated total tokens for RECORD, or nil if incomplete."
+  (let ((input (plist-get record :input-tokens))
+        (output (plist-get record :output-tokens)))
+    (when (and input output)
+      (+ input output))))
+
+(defun skiff--usage-record-summary (record)
+  "Return a short progress summary for a settled RECORD."
+  (format "%s %s: %s in / %s out / %s total tokens; %.1fs"
+          (plist-get record :kind)
+          (plist-get record :outcome)
+          (or (plist-get record :input-tokens) "?")
+          (or (plist-get record :output-tokens) "?")
+          (or (skiff--usage-total record) "?")
+          (plist-get record :elapsed-seconds)))
+
+(defun skiff--usage-summary ()
+  "Summarize settled API calls, or return nil if there are none."
+  (when-let* ((records (reverse (plist-get skiff--usage :records))))
+    (let ((summary
+           (mapconcat #'skiff--usage-record-summary records "; ")))
+      (if (not (cdr records))
+          summary
+        (let ((total 0)
+              (complete t))
+          (dolist (record records)
+            (let ((tokens (skiff--usage-total record)))
+              (if tokens
+                  (setq total (+ total tokens))
+                (setq complete nil))))
+          (concat summary
+                  (format "; %s: %d tokens"
+                          (if complete "total" "known total")
+                          total)))))))
+
 ;;;; Request Handling
 
 (defun skiff--request-callback (callback)
@@ -609,10 +704,26 @@ Do not enforce title length."
             (apply callback args)))))))
 
 (defun skiff--request-fail (type text)
-  "Clear active request state and report TYPE and TEXT."
+  "Clear active request state and report TYPE and TEXT with usage."
   (setq skiff--request-token nil
         skiff--request nil)
-  (message "Skiff: %s: %s" type text))
+  (skiff--usage-finish 'failed)
+  (skiff--request-progress (format "%s: %s" type text) t))
+
+(defun skiff--request-progress (text &optional final)
+  "Display request progress TEXT and settled API usage.
+When FINAL is non-nil, discard usage accounting after reporting."
+  (unwind-protect
+      (let ((summary
+             (condition-case nil
+                 (skiff--usage-summary)
+               (error "usage summary unavailable"))))
+        (if summary
+            (message "Skiff: %s %s" text summary)
+          (message "Skiff: %s" text))
+        (redisplay))
+    (when final
+      (setq skiff--usage nil))))
 
 (defun skiff--request-launch (start)
   "Call START and retain its handle only while this request is active."
@@ -634,6 +745,7 @@ Do not enforce title length."
         skiff--request-conversation-end
         (copy-marker (skiff--conversation-pos-end) t))
   (setq skiff--request-messages (skiff--conversation-get-messages))
+  (skiff--usage-begin)
   (setq skiff--request-token (make-symbol "skiff-request"))
   (save-excursion
     (goto-char skiff--request-conversation-end)
@@ -645,25 +757,29 @@ Do not enforce title length."
 (defun skiff--do-request-titles ()
   "Generate titles for the completed exchange."
   (skiff--request-progress "generating titles...")
+  (skiff--usage-start 'titles)
   (skiff--request-launch
    (lambda ()
      (skiff--llm-send-title-request
       skiff--request-messages
       (lambda (json-string)
+        (skiff--usage-finish 'completed)
         (condition-case err
             (progn
               (apply #'skiff--conversation-set-titles
                      (skiff--llm-parse-titles json-string))
               (setq skiff--request-token nil
                     skiff--request nil)
-              (skiff--request-progress "done."))
+              (skiff--request-progress "done." t))
           (error
            (skiff--request-fail (car err)
-                                (error-message-string err)))))))))
+                                (error-message-string err)))))
+      (when skiff--usage #'skiff--usage-update)))))
 
 (defun skiff--do-request-message ()
   "Send request for assistant response message."
   (skiff--request-progress "requesting assistant response...")
+  (skiff--usage-start 'answer)
   (skiff--request-launch
    (lambda ()
      (skiff--llm-send
@@ -671,6 +787,7 @@ Do not enforce title length."
       (current-buffer)
       skiff--request-assistant-start
       (lambda ()
+        (skiff--usage-finish 'completed)
         (when skiff-normalize-responses
           (skiff--request-progress "normalizing response...")
           (skiff--conversation-normalize
@@ -694,7 +811,8 @@ Do not enforce title length."
               (setq skiff--request-token (make-symbol "skiff-request"))
               (skiff--do-request-titles))
           (setq skiff--request-token nil)
-          (skiff--request-progress "done.")))))))
+          (skiff--request-progress "done." t)))
+      (when skiff--usage #'skiff--usage-update)))))
 
 (defun skiff--do-cancel ()
   "Cancel the active request, ignoring subsequent callbacks."
@@ -703,6 +821,7 @@ Do not enforce title length."
   (let ((request skiff--request))
     (setq skiff--request-token nil
           skiff--request nil)
+    (skiff--usage-finish 'cancelled)
     (if request
         (condition-case err
             (progn
@@ -718,16 +837,13 @@ Do not enforce title length."
                 ;; bug resurfaces.
                 (switch-to-buffer (generate-new-buffer "*skiff--temp*")))
               (llm-cancel-request request)
-              (message "Skiff: request cancelled."))
+              (skiff--request-progress "request cancelled." t))
           (error
-           (message "Skiff: callbacks disabled; cancellation failed: %s"
-                    (error-message-string err))))
-      (message "Skiff: request cancelled."))))
-
-(defun skiff--request-progress (text)
-  "Display request progress TEXT before continuing work."
-  (message "Skiff: %s" text)
-  (redisplay))
+           (skiff--request-progress
+            (format "callbacks disabled; cancellation failed: %s"
+                    (error-message-string err))
+            t)))
+      (skiff--request-progress "request cancelled." t))))
 
 (provide 'skiff)
 ;;; skiff.el ends here
