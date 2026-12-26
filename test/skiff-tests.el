@@ -338,3 +338,68 @@
         (should-not skiff--request-token)
         (should-not skiff--request)
         (should-not skiff--usage)))))
+
+(ert-deftest skiff-usage-column-selection ()
+  (let ((record '(:kind answer :input-tokens 1200 :output-tokens 0)))
+    (should (equal (skiff--usage-cell record 'input-tokens) "1200"))
+    (should (equal (skiff--usage-cell record 'total-tokens) "1200"))
+    (should (equal (skiff--usage-cell record 'model) ""))
+    (should (equal (skiff--usage-render (list record) nil) ""))
+    (should-error (skiff--usage-render nil '(unknown)))
+    (should-error (skiff--usage-render nil '(kind kind)))))
+
+(ert-deftest skiff-usage-table-totals ()
+  (let ((records
+         '((:input-tokens 10 :output-tokens 2 :elapsed-seconds 1.25)
+           (:input-tokens 4 :elapsed-seconds 0.75))))
+    (should
+     (equal
+      (skiff--usage-total-cells
+       records '(input-tokens output-tokens total-tokens elapsed-seconds))
+      '("14" "2" "12" "2.0")))
+    (should
+     (equal
+      (skiff--usage-total-cells
+       records '(model kind output-tokens))
+      '("Known total" "" "2")))
+    (should
+     (equal
+      (skiff--usage-total-cells
+       '((:input-tokens 0)) '(input-tokens output-tokens))
+      '("0" "")))))
+
+(ert-deftest skiff-usage-table-rendering ()
+  (let* ((records
+          '((:kind answer :input-tokens 1200 :output-tokens 0)))
+         (rendered
+          (skiff--usage-render records '(kind total-tokens))))
+    (with-temp-buffer
+      (markdown-mode)
+      (insert rendered)
+      (syntax-propertize (point-max))
+      (goto-char (point-min))
+      (should (equal (thing-at-point 'line t) "**API usage**\n"))
+      (forward-line 2)
+      (should (markdown-table-at-point-p))
+      (should (equal (markdown-table-get-cell 1) "Kind"))
+      (forward-line 2)
+      (should (equal (markdown-table-get-cell 1) "answer"))
+      (should (equal (markdown-table-get-cell 2) "1200"))
+      (forward-line 1)
+      (should (equal (markdown-table-get-cell 1) "Known total"))
+      (should (equal (markdown-table-get-cell 2) "1200")))))
+
+(ert-deftest skiff-usage-column-snapshot ()
+  (with-temp-buffer
+    (let ((skiff-log-usage t)
+          (skiff-usage-columns (list 'kind 'total-tokens)))
+      (skiff--usage-begin)
+      (setcar skiff-usage-columns 'model)
+      (should
+       (equal (plist-get skiff--usage :columns)
+              '(kind total-tokens))))))
+
+(ert-deftest skiff-usage-table-cell-escaping ()
+  (should
+   (equal (skiff--usage-cell-text "a|b\n*c*")
+          "a&#124;b &#42;c&#42;")))

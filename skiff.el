@@ -47,6 +47,30 @@ transcript logging is not implemented yet."
   :group 'skiff
   :type 'boolean)
 
+(defcustom skiff-usage-columns
+  '(finished kind outcome input-tokens output-tokens
+             total-tokens elapsed-seconds)
+  "Ordered columns to persist in conversation usage logs.
+Nil means no persistent usage table; echo-area reporting remains enabled.
+
+Column changes take effect on a subsequent logging sequence.  Removed
+historical fields will be discarded when its log is successfully updated.
+Newly added historical fields will be blank.
+
+The model column contains a best-effort label, not a verified model ID."
+  :group 'skiff
+  :type
+  '(repeat
+    (choice
+     (const finished)
+     (const kind)
+     (const outcome)
+     (const model)
+     (const input-tokens)
+     (const output-tokens)
+     (const total-tokens)
+     (const elapsed-seconds))))
+
 ;;;; Mode and Keymap
 
 (defvar skiff-mode-map
@@ -612,10 +636,11 @@ Do not enforce title length."
   "Temporary usage accounting for the active send sequence.")
 
 (defun skiff--usage-begin ()
-  "Initialize accounting using the current logging preference."
+  "Initialize accounting using the current logging preferences."
   (setq skiff--usage
         (when skiff-log-usage
-          (list :current nil :records nil))))
+          (list :current nil :records nil
+                :columns (copy-sequence skiff-usage-columns)))))
 
 (defun skiff--usage-start (kind)
   "Begin accounting for an API call of KIND."
@@ -690,6 +715,132 @@ Missing or invalid values do not erase previously captured counts."
                   (format "; %s: %d tokens"
                           (if complete "total" "known total")
                           total)))))))
+
+(defconst skiff--usage-column-specs
+  '((finished "Finished" :finished text)
+    (kind "Kind" :kind text)
+    (outcome "Outcome" :outcome text)
+    (model "Model" :model text)
+    (input-tokens "Input" :input-tokens integer)
+    (output-tokens "Output" :output-tokens integer)
+    (total-tokens "Total" :total-tokens integer)
+    (elapsed-seconds "Seconds" :elapsed-seconds decimal))
+  "Usage columns: identifier, heading, property, and value type.")
+
+(defun skiff--usage-check-columns (columns)
+  "Validate selected COLUMNS, rejecting unknown or duplicate entries."
+  (unless (proper-list-p columns)
+    (error "Usage columns must be a proper list"))
+  (let (seen)
+    (dolist (column columns)
+      (unless (assq column skiff--usage-column-specs)
+        (error "Unknown usage column: %S" column))
+      (when (memq column seen)
+        (error "Duplicate usage column: %S" column))
+      (push column seen))))
+
+(defun skiff--usage-cell-text (value)
+  "Return VALUE as safe single-line text for a Markdown table cell.
+Encode markup characters as HTML entities, including pipe delimiters."
+  (let ((text (format "%s" value)))
+    (dolist (pair '(("&" . "&amp;")
+                    ("<" . "&lt;")
+                    (">" . "&gt;")
+                    ("|" . "&#124;")
+                    ("\\" . "&#92;")
+                    ("`" . "&#96;")
+                    ("*" . "&#42;")
+                    ("_" . "&#95;")
+                    ("[" . "&#91;")
+                    ("]" . "&#93;")
+                    ("\r" . " ")
+                    ("\n" . " ")
+                    ("\t" . " ")))
+      (setq text
+            (string-replace (car pair) (cdr pair) text)))
+    text))
+
+(defun skiff--usage-cell (record column)
+  "Return the rendered cell for COLUMN in RECORD."
+  (let* ((spec (assq column skiff--usage-column-specs))
+         (value
+          (if (eq column 'total-tokens)
+              (skiff--usage-total record)
+            (plist-get record (nth 2 spec)))))
+    (cond
+     ((null value) "")
+     ((eq column 'finished)
+      (format-time-string "%Y-%m-%dT%H:%M:%S%z" value))
+     ((eq (nth 3 spec) 'integer) (format "%d" value))
+     ((eq (nth 3 spec) 'decimal) (format "%.1f" value))
+     (t (skiff--usage-cell-text value)))))
+
+(defun skiff--usage-total-cells (records columns)
+  "Return a final totals row for RECORDS using COLUMNS.
+Label the first selected descriptive column, if any, as Known total.
+Sum known values independently for each selected numeric column."
+  (let (labeled)
+    (mapcar
+     (lambda (column)
+       (let ((spec (assq column skiff--usage-column-specs)))
+         (if (eq (nth 3 spec) 'text)
+             (if labeled
+                 ""
+               (setq labeled t)
+               "Known total")
+           (let ((sum 0)
+                 known)
+             (dolist (record records)
+               (let ((value
+                      (if (eq column 'total-tokens)
+                          (skiff--usage-total record)
+                        (plist-get record (nth 2 spec)))))
+                 (when value
+                   (setq known t
+                         sum (+ sum value)))))
+             (if known
+                 (if (eq (nth 3 spec) 'integer)
+                     (format "%d" sum)
+                   (format "%.1f" sum))
+               "")))))
+     columns)))
+
+(defun skiff--usage-render (records columns)
+  "Return a labeled Markdown usage log for RECORDS and COLUMNS.
+RECORDS are in chronological order.  The final data row holds totals.
+Return an empty string when COLUMNS is nil.  Do not modify any buffer."
+  (skiff--usage-check-columns columns)
+  (if (null columns)
+      ""
+    (let* ((headings
+            (mapcar
+             (lambda (column)
+               (nth 1 (assq column skiff--usage-column-specs)))
+             columns))
+           (rows
+            (append
+             (list headings)
+             (mapcar
+              (lambda (record)
+                (mapcar
+                 (lambda (column)
+                   (skiff--usage-cell record column))
+                 columns))
+              records)
+             (list (skiff--usage-total-cells records columns)))))
+      (with-temp-buffer
+        (markdown-mode)
+        (insert "**API usage**\n\n")
+        (let ((start (point)))
+          (markdown-insert-table (length rows) (length columns) "")
+          (dolist (row rows)
+            (dolist (cell row)
+              (delete-horizontal-space)
+              (insert cell)
+              (markdown-table-forward-cell)))
+          (goto-char start)
+          (markdown-table-align))
+        (buffer-substring-no-properties (point-min) (point-max))))))
 
 ;;;; Request Handling
 
