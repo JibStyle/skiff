@@ -348,26 +348,6 @@
     (should-error (skiff--usage-render nil '(unknown)))
     (should-error (skiff--usage-render nil '(kind kind)))))
 
-(ert-deftest skiff-usage-table-totals ()
-  (let ((records
-         '((:input-tokens 10 :output-tokens 2 :elapsed-seconds 1.25)
-           (:input-tokens 4 :elapsed-seconds 0.75))))
-    (should
-     (equal
-      (skiff--usage-total-cells
-       records '(input-tokens output-tokens total-tokens elapsed-seconds))
-      '("14" "2" "12" "2.0")))
-    (should
-     (equal
-      (skiff--usage-total-cells
-       records '(model kind output-tokens))
-      '("Known total" "" "2")))
-    (should
-     (equal
-      (skiff--usage-total-cells
-       '((:input-tokens 0)) '(input-tokens output-tokens))
-      '("0" "")))))
-
 (ert-deftest skiff-usage-table-rendering ()
   (let* ((records
           '((:kind answer :input-tokens 1200 :output-tokens 0)))
@@ -548,3 +528,235 @@
       (should (string-search "a&#124;b" rendered))
       (should (string-search "c&#124;d" rendered))
       (should-not (string-search "&amp;#124;" rendered)))))
+
+(defun skiff-test--usage-table ()
+  "Read this conversation's usage table using fresh target markers."
+  (let ((target (skiff--usage-target)))
+    (unwind-protect
+        (plist-get
+         (skiff--usage-log (skiff--usage-preamble target))
+         :table)
+      (dolist (marker target)
+        (set-marker marker nil)))))
+
+(ert-deftest skiff-usage-persist-round-trip ()
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "# Conversation\n\nNotes stay here.\n\n## User\n\nhi\n")
+    (goto-char (point-min))
+    (let ((target (skiff--usage-target)))
+      (skiff--usage-write
+       target '((:kind answer :input-tokens 10))
+       '(kind input-tokens))
+      ;; Reusing target checks that insertion preserved its markers.
+      (skiff--usage-write
+       target '((:kind titles :input-tokens 4 :output-tokens 2))
+       '(output-tokens kind input-tokens))
+      (should
+       (equal
+        (skiff-test--usage-table)
+        '(
+          :columns (output-tokens kind input-tokens)
+          :rows (("" "answer" "10") ("2" "titles" "4")))))
+      (should (string-search "Notes stay here.\n\n" (buffer-string)))
+      (syntax-propertize (point-max))
+      (should (equal (skiff--conversation-get-messages) '("hi")))
+      (let ((saved-text (buffer-string)))
+        (with-temp-buffer
+          (markdown-mode)
+          (insert saved-text)
+          (goto-char (point-min))
+          (should (= (length
+                      (plist-get (skiff-test--usage-table) :rows))
+                     2))))
+      (skiff--usage-write target nil nil)
+      (should-not (string-search "**API usage**" (buffer-string)))
+      (should
+       (string-search
+        "Notes stay here.\n\n" (buffer-string))))))
+
+(ert-deftest skiff-usage-persist-malformed-log-unchanged ()
+  (dolist
+      (metadata
+       '("**API usage**\n\nNot a table.\n\n"
+         "**API usage**\n\n| Unknown |\n| --- |\n| total |\n\n"
+         "**API usage**\n\n| Input |\n| --- |\n| 0 |\n\n\
+**API usage**\n\n| Input |\n| --- |\n| 0 |\n\n"))
+    (with-temp-buffer
+      (markdown-mode)
+      (insert "# Conversation\n\n" metadata "## User\n\nhi\n")
+      (goto-char (point-min))
+      (let ((target (skiff--usage-target))
+            (before (buffer-string)))
+        ;; Empty columns must not bypass malformed-log protection.
+        (dolist (columns '((input-tokens) nil))
+          (should-error
+           (skiff--usage-write
+            target '((:input-tokens 1)) columns))
+          (should (equal before (buffer-string))))))))
+
+(ert-deftest skiff-usage-persist-ignores-code-label ()
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "# Conversation\n\n```text\n**API usage**\n```\n\n\
+## User\n\nhi\n")
+    (goto-char (point-min))
+    (let ((target (skiff--usage-target)))
+      (skiff--usage-write target '((:input-tokens 10)) '(input-tokens))
+      (should
+       (string-search
+        "```text\n**API usage**\n```\n" (buffer-string)))
+      (should
+       (equal (plist-get (skiff-test--usage-table) :rows)
+              '(("10")))))))
+
+(ert-deftest skiff-usage-persist-rejects-changed-boundary ()
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "# Conversation\n\n## User\n\nhi\n")
+    (goto-char (point-min))
+    (let ((target (skiff--usage-target)))
+      (goto-char (cadr target))
+      (insert "## Inserted message\n\n")
+      (let ((before (buffer-string)))
+        (should-error
+         (skiff--usage-write
+          target '((:input-tokens 10)) '(input-tokens)))
+        (should (equal before (buffer-string)))))))
+
+(ert-deftest skiff-usage-persist-failure-cleans-up ()
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "# Conversation\n\n**API usage**\n\nBroken log.\n\n\
+## User\n\nhi\n")
+    (goto-char (point-min))
+    (let ((skiff-log-usage t)
+          report)
+      (skiff--usage-begin)
+      (skiff--usage-start 'answer)
+      (skiff--usage-update 10 2)
+      (skiff--usage-finish 'completed)
+      (let ((before (buffer-string))
+            (target (plist-get skiff--usage :target)))
+        (cl-letf (((symbol-function 'message)
+                   (lambda (format-string &rest args)
+                     (setq report (apply #'format format-string args)))))
+          (skiff--request-progress "done." t))
+        (should (string-search "usage log unchanged:" report))
+        (should (string-search "12 total tokens" report))
+        (should (equal before (buffer-string)))
+        (should-not skiff--usage)
+        (dolist (marker target)
+          (should-not (marker-buffer marker)))))))
+
+(ert-deftest skiff-usage-persist-full-send ()
+  (dolist (scenario '(answer titles failed cancelled disabled))
+    (with-temp-buffer
+      (markdown-mode)
+      (insert "# First\n\n## User\n\nhi\n\n\
+# Second\n\nDo not change this.\n\n## User\n\nother\n")
+      (goto-char (point-min))
+      (let ((skiff-log-usage (not (eq scenario 'disabled)))
+            (skiff-usage-columns '(kind outcome model input-tokens))
+            (skiff-generate-titles (eq scenario 'titles))
+            (skiff-normalize-responses nil)
+            (inhibit-message t)
+            (message-log-max nil)
+            success failure title-success
+            prompts)
+        (cl-letf
+            (((symbol-function 'skiff--llm-provider)
+              (lambda () 'test-provider))
+             ((symbol-function 'llm-name)
+              (lambda (_) "Test model"))
+             ((symbol-function 'skiff--llm-context)
+              (lambda () nil))
+             ((symbol-function 'llm-chat-streaming)
+              (lambda (_provider prompt _partial response error-callback
+                                 &optional _multi)
+                (push prompt prompts)
+                (setq success response failure error-callback)
+                'answer-handle))
+             ((symbol-function 'llm-chat-async)
+              (lambda (_provider prompt response _error &optional _multi)
+                (push prompt prompts)
+                (setq title-success response)
+                'title-handle))
+             ((symbol-function 'llm-cancel-request)
+              (lambda (_) nil)))
+          (syntax-propertize (point-max))
+          (skiff--do-send)
+          (pcase scenario
+            ('failed (funcall failure 'test-error "Failure"))
+            ('cancelled (skiff--do-cancel))
+            (_
+             (funcall success
+                      (if skiff-log-usage
+                          '(
+                            :text "Hello" :input-tokens 10
+                            :output-tokens 2)
+                        "Hello"))))
+          (when title-success
+            (funcall
+             title-success
+             (list :text
+                   (concat "{\"conversation-title\":\"Greeting\","
+                           "\"user-title\":\"Question\","
+                           "\"assistant-title\":\"Reply\"}")
+                   :input-tokens 20 :output-tokens 3)))
+          (should-not skiff--request-token)
+          (should-not skiff--request)
+          (should-not skiff--usage)
+          (should
+           (string-search
+            "# Second\n\nDo not change this.\n\n## User\n\nother\n"
+            (buffer-string)))
+          (goto-char (point-min))
+          (if (eq scenario 'disabled)
+              (should-not (skiff-test--usage-table))
+            (let ((rows
+                   (plist-get (skiff-test--usage-table) :rows)))
+              (should (= (length rows)
+                         (if (eq scenario 'titles) 2 1)))
+              (should (equal (nth 2 (car rows)) "Test model"))
+              (should
+               (equal (nth 1 (car rows))
+                      (pcase scenario
+                        ('failed "failed")
+                        ('cancelled "cancelled")
+                        (_ "completed"))))))
+          ;; No usage metadata entered either prompt.
+          (dolist (prompt prompts)
+            (should-not
+             (string-search "**API usage**" (prin1-to-string prompt))))
+          ;; Rebuilding history also excludes the persisted log.
+          (when (memq scenario '(answer titles disabled))
+            (syntax-propertize (point-max))
+            (should
+             (equal (skiff--conversation-get-messages)
+                    '("hi" "Hello" "")))))))))
+
+(ert-deftest skiff-usage-existing-log-excluded-from-prompt ()
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "# Conversation\n\n")
+    (insert
+     (skiff--usage-render
+      '((:kind answer :input-tokens 999)) '(kind input-tokens)))
+    (insert "\n## User\n\nhi\n")
+    (goto-char (point-min))
+    (syntax-propertize (point-max))
+    (should (equal (skiff--conversation-get-messages) '("hi")))))
+
+(ert-deftest skiff-usage-persist-read-only-buffer ()
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "# Conversation\n\n## User\n\nhi\n")
+    (goto-char (point-min))
+    (let ((target (skiff--usage-target))
+          (before (buffer-string))
+          (buffer-read-only t))
+      (should-error
+       (skiff--usage-write
+        target '((:input-tokens 10)) '(input-tokens)))
+      (should (equal before (buffer-string))))))

@@ -39,12 +39,16 @@
   :type 'boolean)
 
 (defcustom skiff-log-usage nil
-  "Whether to collect and report provider-reported API token usage.
-The value is captured when a send sequence begins.  Answer and title
-requests are accounted for separately.  Missing usage is not zero.
+  "Whether to report API usage and record it in conversation preambles.
+Capture this preference and `skiff-usage-columns' when sending.
+Account for answer and title requests separately.
 
-Currently this reports through progress messages only.  Persistent
-transcript logging is not implemented yet."
+Missing usage is unknown, not zero.  Cancelled or failed requests may
+still incur charges.  Statistics are editable, best-effort records,
+not verified billing data.
+
+Updates modify the conversation buffer but do not save its file.
+When nil, leave existing usage logs untouched."
   :group 'skiff
   :type 'boolean)
 
@@ -493,7 +497,8 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
 
 (defun skiff--conversation-set-titles
     (conversation-title user-title assistant-title)
-  "Set CONVERSATION-TITLE, USER-TITLE, and ASSISTANT-TITLE."
+  "Set CONVERSATION-TITLE, USER-TITLE, and ASSISTANT-TITLE.
+Preserve the usage boundary marker when replacing its message heading."
   (save-excursion
     (goto-char skiff--request-conversation-start)
     (skiff--markdown-set-header 1 conversation-title)
@@ -502,7 +507,16 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
     (skiff--markdown-set-header 2 assistant-title)
     (goto-char skiff--request-assistant-start)
     (markdown-backward-same-level 1)
-    (skiff--markdown-set-header 2 user-title)))
+    (let* ((heading (point))
+           (target (plist-get skiff--usage :target))
+           (boundary (and (listp target) (cadr target)))
+           (preserve
+            (and (markerp boundary)
+                 (eq (marker-buffer boundary) (current-buffer))
+                 (= (marker-position boundary) heading))))
+      (skiff--markdown-set-header 2 user-title)
+      (when preserve
+        (set-marker boundary heading)))))
 
 ;;;; LLM interaction
 
@@ -640,8 +654,14 @@ Do not enforce title length."
   "Initialize accounting using the current logging preferences."
   (setq skiff--usage
         (when skiff-log-usage
-          (list :current nil :records nil
-                :columns (copy-sequence skiff-usage-columns)))))
+          (list
+           :current nil :records nil
+           :columns (copy-tree skiff-usage-columns)
+           :target
+           (when (derived-mode-p 'markdown-mode)
+             (condition-case err
+                 (skiff--usage-target)
+               (error (error-message-string err))))))))
 
 (defun skiff--usage-start (kind)
   "Begin accounting for an API call of KIND."
@@ -649,6 +669,9 @@ Do not enforce title length."
     (when skiff--usage
       (setf (plist-get skiff--usage :current)
             (list :kind kind
+                  :model
+                  (ignore-errors
+                    (llm-name (skiff--llm-provider)))
                   :started (current-time)
                   :finished nil
                   :elapsed-seconds nil
@@ -775,36 +798,6 @@ Encode markup characters as HTML entities, including pipe delimiters."
      ((eq (nth 3 spec) 'integer) (format "%d" value))
      ((eq (nth 3 spec) 'decimal) (format "%.1f" value))
      (t (skiff--usage-cell-text value)))))
-
-(defun skiff--usage-total-cells (records columns)
-  "Return a final totals row for RECORDS using COLUMNS.
-Label the first selected descriptive column, if any, as Known total.
-Sum known values independently for each selected numeric column."
-  (let (labeled)
-    (mapcar
-     (lambda (column)
-       (let ((spec (assq column skiff--usage-column-specs)))
-         (if (eq (nth 3 spec) 'text)
-             (if labeled
-                 ""
-               (setq labeled t)
-               "Known total")
-           (let ((sum 0)
-                 known)
-             (dolist (record records)
-               (let ((value
-                      (if (eq column 'total-tokens)
-                          (skiff--usage-total record)
-                        (plist-get record (nth 2 spec)))))
-                 (when value
-                   (setq known t
-                         sum (+ sum value)))))
-             (if known
-                 (if (eq (nth 3 spec) 'integer)
-                     (format "%d" sum)
-                   (format "%.1f" sum))
-               "")))))
-     columns)))
 
 (defun skiff--usage-render (records columns)
   "Return a labeled Markdown usage log for RECORDS and COLUMNS.
@@ -999,6 +992,151 @@ Return an empty string when COLUMNS is nil."
              records))))
       (skiff--usage-render-rows rows columns))))
 
+(defun skiff--usage-target ()
+  "Capture heading and first-message markers for this conversation."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (syntax-propertize (point-max))
+      (goto-char (skiff--conversation-pos-start))
+      (let* ((start (point))
+             (message (skiff--conversation-pos-message-next)))
+        (unless message
+          (error "Conversation has no message heading"))
+        (list (copy-marker start) (copy-marker message t))))))
+
+(defun skiff--usage-preamble (target)
+  "Return preamble bounds after validating TARGET's markers.
+The bounds include the H1 heading but exclude the first H2 message."
+  (unless (and (listp target) (= (length target) 2))
+    (error "Usage target is unavailable"))
+  (dolist (marker target)
+    (unless (and (markerp marker)
+                 (eq (marker-buffer marker) (current-buffer)))
+      (error "Usage target marker is unavailable")))
+  (save-excursion
+    (let ((start (marker-position (car target)))
+          (message (marker-position (cadr target))))
+      (goto-char start)
+      (unless (and (= (point) (line-beginning-position))
+                   (markdown-heading-at-point)
+                   (= (markdown-outline-level) 1))
+        (error "Conversation heading changed or disappeared"))
+      (unless (equal (skiff--conversation-pos-message-next) message)
+        (error "Conversation message boundary changed"))
+      (goto-char message)
+      (unless (and (markdown-heading-at-point)
+                   (= (markdown-outline-level) 2)
+                   (= (skiff--conversation-pos-start) start))
+        (error "Conversation message boundary is ambiguous"))
+      (cons start message))))
+
+(defun skiff--usage-log (bounds)
+  "Locate and read the usage log within preamble BOUNDS.
+Return nil when absent, otherwise :begin, :end, and :table.
+Reject duplicate labels and malformed or ambiguously placed logs.
+Do not modify the buffer."
+  (save-excursion
+    (save-restriction
+      (narrow-to-region (car bounds) (cdr bounds))
+      (goto-char (point-min))
+      (let (labels)
+        (while (not (eobp))
+          (when (and
+                 (equal
+                  (buffer-substring-no-properties
+                   (line-beginning-position) (line-end-position))
+                  "**API usage**")
+                 (not (markdown-code-block-at-point-p)))
+            (push (point) labels))
+          (forward-line 1))
+        (when (cdr labels)
+          (error "Duplicate API usage labels"))
+        (when labels
+          (goto-char (car labels))
+          (unless
+              (save-excursion
+                (and (= (forward-line -1) 0)
+                     (string-blank-p
+                      (buffer-substring-no-properties
+                       (line-beginning-position) (line-end-position)))))
+            (error "API usage label must be a standalone paragraph"))
+          (forward-line 1)
+          (unless (and (not (eobp))
+                       (string-blank-p
+                        (buffer-substring-no-properties
+                         (line-beginning-position) (line-end-position))))
+            (error "Expected a blank line after API usage label"))
+          (skip-chars-forward " \t\r\n")
+          (unless (and (not (eobp))
+                       (markdown-table-at-point-p))
+            (error "Expected a table after API usage label"))
+          (let ((table (skiff--usage-read-table)))
+            (list :begin (car labels)
+                  :end (markdown-table-end)
+                  :table table)))))))
+
+(defun skiff--usage-write (target records columns)
+  "Append RECORDS to TARGET's preamble log using COLUMNS.
+Preserve unrelated text and apply historical column migration.
+Nil COLUMNS removes a recognized log and its label.
+
+Validate and render before editing.  Roll back buffer edits on error.
+Do not save the buffer's file."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (syntax-propertize (point-max))
+      (skiff--usage-check-columns columns)
+      (let* ((bounds (skiff--usage-preamble target))
+             (log (skiff--usage-log bounds))
+             (rendered
+              (skiff--usage-merge-table
+               (plist-get log :table) records columns)))
+        (when (or log columns)
+          (let* ((begin (if log
+                            (plist-get log :begin)
+                          (cdr bounds)))
+                 (end (if log (plist-get log :end) begin))
+                 (replacement
+                  (if (or log (string-empty-p rendered))
+                      rendered
+                    (concat "\n" rendered "\n"))))
+            (atomic-change-group
+              (delete-region begin end)
+              (goto-char begin)
+              ;; Preserve markers attached to following message headings.
+              (insert-before-markers replacement))))))))
+
+(defun skiff--usage-persist ()
+  "Persist settled records for the active usage sequence.
+Signal errors for the progress reporter to display without failing chat."
+  (when-let* ((records (plist-get skiff--usage :records))
+              (target (plist-get skiff--usage :target)))
+    (when (stringp target)
+      (error "%s" target))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (syntax-propertize (point-max))
+        (let ((bounds (skiff--usage-preamble target)))
+          (when (and (markerp skiff--request-assistant-start)
+                     (marker-buffer skiff--request-assistant-start))
+            (goto-char skiff--request-assistant-start)
+            (unless (= (skiff--conversation-pos-start) (car bounds))
+              (error "Response is no longer in the target conversation"))))
+        (skiff--usage-write
+         target (reverse records) (plist-get skiff--usage :columns))))))
+
+(defun skiff--usage-clear ()
+  "Release target markers and discard temporary accounting."
+  (let ((target (plist-get skiff--usage :target)))
+    (when (listp target)
+      (dolist (marker target)
+        (when (markerp marker)
+          (set-marker marker nil)))))
+  (setq skiff--usage nil))
+
 ;;;; Request Handling
 
 (defun skiff--request-callback (callback)
@@ -1020,18 +1158,28 @@ Return an empty string when COLUMNS is nil."
 
 (defun skiff--request-progress (text &optional final)
   "Display request progress TEXT and settled API usage.
-When FINAL is non-nil, discard usage accounting after reporting."
+When FINAL is non-nil, attempt transcript persistence and discard
+accounting even if persistence fails."
   (unwind-protect
       (let ((summary
              (condition-case nil
                  (skiff--usage-summary)
-               (error "usage summary unavailable"))))
-        (if summary
-            (message "Skiff: %s %s" text summary)
-          (message "Skiff: %s" text))
+               (error "usage summary unavailable")))
+            (persistence-error
+             (when final
+               (condition-case err
+                   (progn (skiff--usage-persist) nil)
+                 (error (error-message-string err))))))
+        (message
+         "Skiff: %s%s%s"
+         text
+         (if summary (concat " " summary) "")
+         (if persistence-error
+             (concat "; usage log unchanged: " persistence-error)
+           ""))
         (redisplay))
     (when final
-      (setq skiff--usage nil))))
+      (skiff--usage-clear))))
 
 (defun skiff--request-launch (start)
   "Call START and retain its handle only while this request is active."

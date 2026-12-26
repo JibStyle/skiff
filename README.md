@@ -55,6 +55,8 @@ enable `skiff-mode` to resume. Edits to history affect subsequent requests.
 - `skiff-message-title-length`: requested title length, not a hard limit.
 - `skiff-normalize-responses`: enabled by default; demotes response headings
   and fills text when `auto-fill-function` is enabled. Formatting may change.
+- Optional [API usage logging](docs/usage.md) records best-effort statistics in
+  conversation preambles; disabled by default.
 
 Each send transmits the selected conversation and configured system prompt.
 Title requests additionally include the completed answer. There is no automatic
