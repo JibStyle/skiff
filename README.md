@@ -15,17 +15,14 @@ Install `markdown-mode` and `llm`, plus their dependencies. Development has
 used Emacs 31.1.90, markdown-mode 2.8, and llm 0.34.0. Other versions and
 provider combinations have not been comprehensively tested.
 
-Configure the checkout using `use-package`:
+Add the checkout to `load-path` and configure a provider, for example:
 
 ```emacs-lisp
-(use-package skiff
-  :load-path "~/repos/skiff"
-  :commands (skiff skiff-mode)
-  :init
-  (require 'llm-openai)
-  :custom
-  (skiff-providers
-   '(("OpenAI" . (make-llm-openai :key (getenv "OPENAI_API_KEY"))))))
+(add-to-list 'load-path (expand-file-name "~/repos/skiff"))
+(require 'skiff)
+(require 'llm-openai)
+(setq skiff-providers
+      '(("OpenAI" . (make-llm-openai :key (getenv "OPENAI_API_KEY")))))
 ```
 
 Set credentials outside the repository. Provider entries contain trusted Lisp
