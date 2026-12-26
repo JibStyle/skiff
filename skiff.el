@@ -2,6 +2,7 @@
 
 (require 'llm)
 (require 'markdown-mode)
+(require 'cl-lib)
 
 ;;;; Customization
 
@@ -833,14 +834,111 @@ Return an empty string when COLUMNS is nil.  Do not modify any buffer."
         (insert "**API usage**\n\n")
         (let ((start (point)))
           (markdown-insert-table (length rows) (length columns) "")
-          (dolist (row rows)
-            (dolist (cell row)
-              (delete-horizontal-space)
-              (insert cell)
-              (markdown-table-forward-cell)))
+          (let ((remaining (* (length rows) (length columns))))
+            (dolist (row rows)
+              (dolist (cell row)
+                (delete-horizontal-space)
+                (insert cell)
+                (setq remaining (1- remaining))
+                (unless (zerop remaining)
+                  (markdown-table-forward-cell)))))
           (goto-char start)
           (markdown-table-align))
         (buffer-substring-no-properties (point-min) (point-max))))))
+
+(defun skiff--usage-number (cell type)
+  "Parse numeric CELL of TYPE, returning nil for a blank cell.
+TYPE is `integer' or `decimal'.  Signal an error for invalid content.
+This parses inert text; it does not evaluate Lisp."
+  (unless (string-empty-p cell)
+    (unless
+        (string-match-p
+         (if (eq type 'integer)
+             "\\`[0-9]+\\'"
+           "\\`[0-9]+\\(?:\\.[0-9]+\\)?\\'")
+         cell)
+      (error "Invalid usage number: %S" cell))
+    (string-to-number cell)))
+
+(defun skiff--usage-read-table ()
+  "Read the Markdown usage table at point without modifying it.
+Return a plist with :columns and :rows.  Rows contain rendered cell
+strings in document order, excluding the header and final totals row.
+
+Reject unknown or duplicate headings, inconsistent row widths,
+misplaced separators, and invalid numeric request cells.
+The final data row is treated as totals by convention."
+  (save-excursion
+    (unless (markdown-table-at-point-p)
+      (error "Expected a usage table"))
+    (let ((begin (markdown-table-begin))
+          (end (markdown-table-end))
+          lines)
+      (goto-char begin)
+      (while (< (point) end)
+        (push
+         (if (markdown--is-delimiter-row
+              (buffer-substring-no-properties
+               (line-beginning-position) (line-end-position)))
+             'separator
+           (mapcar
+            #'string-trim
+            (markdown--table-line-to-columns
+             (buffer-substring-no-properties
+              (line-beginning-position) (line-end-position)))))
+         lines)
+        (forward-line 1))
+      (setq lines (nreverse lines))
+      (unless (and (>= (length lines) 3)
+                   (listp (car lines))
+                   (eq (nth 1 lines) 'separator)
+                   (not (memq 'separator (nthcdr 2 lines))))
+        (error "Expected a header, separator, and final totals row"))
+      (let* ((headings (car lines))
+             (columns
+              (mapcar
+               (lambda (heading)
+                 (let ((spec
+                        (cl-find heading skiff--usage-column-specs
+                                 :key #'cadr :test #'equal)))
+                   (unless spec
+                     (error "Unknown usage heading: %S" heading))
+                   (car spec)))
+               headings))
+             (data (nthcdr 2 lines))
+             (rows (butlast data)))
+        (unless columns
+          (error "Usage table has no columns"))
+        (skiff--usage-check-columns columns)
+        (dolist (row data)
+          (unless (= (length row) (length columns))
+            (error "Inconsistent usage table row width")))
+        (dolist (row rows)
+          (cl-mapc
+           (lambda (cell column)
+             (let ((type
+                    (nth 3 (assq column skiff--usage-column-specs))))
+               (when (memq type '(integer decimal))
+                 (skiff--usage-number cell type))))
+           row columns))
+        (list :columns columns :rows rows)))))
+
+(defun skiff--usage-project-rows (table columns)
+  "Project historical TABLE rows onto selected COLUMNS.
+Preserve retained cells verbatim, omit removed columns, and use blank
+cells for newly added columns.  Do not modify TABLE.
+Return nil when COLUMNS is nil."
+  (skiff--usage-check-columns columns)
+  (when columns
+    (let ((old-columns (plist-get table :columns)))
+      (mapcar
+       (lambda (row)
+         (mapcar
+          (lambda (column)
+            (let ((index (cl-position column old-columns)))
+              (if index (nth index row) "")))
+          columns))
+       (plist-get table :rows)))))
 
 ;;;; Request Handling
 

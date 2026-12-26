@@ -387,7 +387,9 @@
       (should (equal (markdown-table-get-cell 2) "1200"))
       (forward-line 1)
       (should (equal (markdown-table-get-cell 1) "Known total"))
-      (should (equal (markdown-table-get-cell 2) "1200")))))
+      (should (equal (markdown-table-get-cell 2) "1200"))
+      (forward-line 1)
+      (should (eobp)))))
 
 (ert-deftest skiff-usage-column-snapshot ()
   (with-temp-buffer
@@ -403,3 +405,78 @@
   (should
    (equal (skiff--usage-cell-text "a|b\n*c*")
           "a&#124;b &#42;c&#42;")))
+(ert-deftest skiff-usage-read-rendered-table ()
+  (let* ((records
+          '((:kind answer :input-tokens 1200 :output-tokens 0)
+            (:kind titles :input-tokens 20)))
+         (rendered
+          (skiff--usage-render
+           records '(kind input-tokens output-tokens))))
+    (with-temp-buffer
+      (markdown-mode)
+      (insert rendered)
+      (syntax-propertize (point-max))
+      (goto-char (point-min))
+      (forward-line 2)
+      (let ((before (buffer-string))
+            (position (point))
+            (table (skiff--usage-read-table)))
+        (should
+         (equal
+          table
+          '(
+            :columns (kind input-tokens output-tokens)
+            :rows (("answer" "1200" "0")
+                   ("titles" "20" "")))))
+        (should (= (point) position))
+        (should (equal (buffer-string) before))
+        (should
+         (equal
+          (skiff--usage-project-rows table '(output-tokens model kind))
+          '(("0" "" "answer")
+            ("" "" "titles"))))
+        (should-not (skiff--usage-project-rows table nil))))))
+
+(ert-deftest skiff-usage-read-numeric-only-table ()
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "| Input |\n| --- |\n| 10 |\n| 0 |\n| 999 |\n")
+    (syntax-propertize (point-max))
+    (goto-char (point-min))
+    ;; The last row is discarded even when its total is incorrect.
+    (should
+     (equal (skiff--usage-read-table)
+            '(:columns (input-tokens) :rows (("10") ("0")))))))
+
+(ert-deftest skiff-usage-read-rejects-malformed-tables ()
+  (dolist
+      (text
+       '("| Unknown |\n| --- |\n| total |\n"
+         "| Kind | Kind |\n| --- | --- |\n| total | |\n"
+         "| Input |\n| --- |\n| -1 |\n| 0 |\n"
+         "| Input |\n| --- |\n| 1,000 |\n| 0 |\n"
+         "| Input |\n| --- |\n| 1 | 2 |\n| 0 |\n"
+         "| Input |\n| --- |\n"))
+    (with-temp-buffer
+      (markdown-mode)
+      (insert text)
+      (syntax-propertize (point-max))
+      (goto-char (point-min))
+      (should-error (skiff--usage-read-table)))))
+
+(ert-deftest skiff-usage-project-preserves-rendered-cells ()
+  (let ((table
+         '(
+           :columns (model input-tokens)
+           :rows (("a&#124;b" "12")))))
+    (should
+     (equal
+      (skiff--usage-project-rows table '(input-tokens model outcome))
+      '(("12" "a&#124;b" ""))))))
+
+(ert-deftest skiff-usage-number-validation ()
+  (should (= (skiff--usage-number "0" 'integer) 0))
+  (should (= (skiff--usage-number "1.5" 'decimal) 1.5))
+  (should-not (skiff--usage-number "" 'integer))
+  (should-error (skiff--usage-number "1.5" 'integer))
+  (should-error (skiff--usage-number "NaN" 'decimal)))
