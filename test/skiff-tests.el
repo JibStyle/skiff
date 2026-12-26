@@ -480,3 +480,71 @@
   (should-not (skiff--usage-number "" 'integer))
   (should-error (skiff--usage-number "1.5" 'integer))
   (should-error (skiff--usage-number "NaN" 'decimal)))
+
+(ert-deftest skiff-usage-merge-column-migration ()
+  (let* ((table
+          '(:columns (kind input-tokens)
+                     :rows (("answer" "10"))))
+         (before (copy-tree table))
+         (rendered
+          (skiff--usage-merge-table
+           table
+           '((:kind titles :input-tokens 4 :output-tokens 2))
+           '(output-tokens kind input-tokens))))
+    (should (equal table before))
+    (with-temp-buffer
+      (markdown-mode)
+      (insert rendered)
+      (syntax-propertize (point-max))
+      (goto-char (point-min))
+      (forward-line 2)
+      (should
+       (equal
+        (skiff--usage-read-table)
+        '(:columns (output-tokens kind input-tokens)
+                   :rows (("" "answer" "10")
+                          ("2" "titles" "4"))))))))
+
+(ert-deftest skiff-usage-merge-does-not-reconstruct-old-totals ()
+  (let ((table
+         '(:columns (input-tokens output-tokens)
+                    :rows (("10" "2")))))
+    (with-temp-buffer
+      (markdown-mode)
+      (insert
+       (skiff--usage-merge-table
+        table '((:input-tokens 4 :output-tokens 1))
+        '(total-tokens)))
+      (syntax-propertize (point-max))
+      (goto-char (point-min))
+      (forward-line 2)
+      (should
+       (equal (skiff--usage-read-table)
+              '(:columns (total-tokens) :rows (("") ("5")))))
+      (goto-char (markdown-table-end))
+      (forward-line -1)
+      (should (equal (markdown-table-get-cell 1) "5")))))
+
+(ert-deftest skiff-usage-row-totals-known-values ()
+  (should
+   (equal
+    (skiff--usage-row-totals
+     '(("10" "" "1.2") ("0" "2" "0.8"))
+     '(input-tokens output-tokens elapsed-seconds))
+    '("10" "2" "2.0")))
+  (should
+   (equal
+    (skiff--usage-row-totals '(("" "")) '(kind output-tokens))
+    '("Known total" ""))))
+
+(ert-deftest skiff-usage-merge-empty-columns-and-escaping ()
+  (let ((table
+         '(:columns (model)
+                    :rows (("a&#124;b")))))
+    (should (equal (skiff--usage-merge-table table nil nil) ""))
+    (let ((rendered
+           (skiff--usage-merge-table
+            table '((:model "c|d")) '(model))))
+      (should (string-search "a&#124;b" rendered))
+      (should (string-search "c&#124;d" rendered))
+      (should-not (string-search "&amp;#124;" rendered)))))

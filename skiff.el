@@ -810,41 +810,7 @@ Sum known values independently for each selected numeric column."
   "Return a labeled Markdown usage log for RECORDS and COLUMNS.
 RECORDS are in chronological order.  The final data row holds totals.
 Return an empty string when COLUMNS is nil.  Do not modify any buffer."
-  (skiff--usage-check-columns columns)
-  (if (null columns)
-      ""
-    (let* ((headings
-            (mapcar
-             (lambda (column)
-               (nth 1 (assq column skiff--usage-column-specs)))
-             columns))
-           (rows
-            (append
-             (list headings)
-             (mapcar
-              (lambda (record)
-                (mapcar
-                 (lambda (column)
-                   (skiff--usage-cell record column))
-                 columns))
-              records)
-             (list (skiff--usage-total-cells records columns)))))
-      (with-temp-buffer
-        (markdown-mode)
-        (insert "**API usage**\n\n")
-        (let ((start (point)))
-          (markdown-insert-table (length rows) (length columns) "")
-          (let ((remaining (* (length rows) (length columns))))
-            (dolist (row rows)
-              (dolist (cell row)
-                (delete-horizontal-space)
-                (insert cell)
-                (setq remaining (1- remaining))
-                (unless (zerop remaining)
-                  (markdown-table-forward-cell)))))
-          (goto-char start)
-          (markdown-table-align))
-        (buffer-substring-no-properties (point-min) (point-max))))))
+  (skiff--usage-merge-table nil records columns))
 
 (defun skiff--usage-number (cell type)
   "Parse numeric CELL of TYPE, returning nil for a blank cell.
@@ -939,6 +905,99 @@ Return nil when COLUMNS is nil."
               (if index (nth index row) "")))
           columns))
        (plist-get table :rows)))))
+
+(defun skiff--usage-row-totals (rows columns)
+  "Return totals cells for rendered ROWS in selected COLUMNS.
+Sum each numeric column independently.  Blank cells remain unknown.
+Label the first descriptive column as Known total, when available.
+
+Elapsed totals sum persisted, rounded values so they agree with the
+visible rows.  Historical token totals are never reconstructed from
+other columns."
+  (let ((index 0)
+        labeled)
+    (mapcar
+     (lambda (column)
+       (let* ((spec (assq column skiff--usage-column-specs))
+              (type (nth 3 spec))
+              (cell
+               (if (eq type 'text)
+                   (unless labeled
+                     (setq labeled t)
+                     "Known total")
+                 (let ((sum 0)
+                       known)
+                   (dolist (row rows)
+                     (let ((value
+                            (skiff--usage-number (nth index row) type)))
+                       (when value
+                         (setq known t
+                               sum (+ sum value)))))
+                   (when known
+                     (format (if (eq type 'integer) "%d" "%.1f") sum))))))
+         (setq index (1+ index))
+         (or cell "")))
+     columns)))
+
+(defun skiff--usage-render-rows (rows columns)
+  "Return a labeled usage table for rendered ROWS and COLUMNS.
+Append a freshly calculated totals row.  Do not modify any buffer.
+Callers must supply safe, single-line rendered cell strings."
+  (skiff--usage-check-columns columns)
+  (if (null columns)
+      ""
+    (dolist (row rows)
+      (unless (= (length row) (length columns))
+        (error "Inconsistent usage table row width")))
+    (let* ((headings
+            (mapcar
+             (lambda (column)
+               (nth 1 (assq column skiff--usage-column-specs)))
+             columns))
+           (all-rows
+            (append (list headings)
+                    rows
+                    (list (skiff--usage-row-totals rows columns)))))
+      (with-temp-buffer
+        (markdown-mode)
+        (insert "**API usage**\n\n")
+        (let ((start (point)))
+          (markdown-insert-table
+           (length all-rows) (length columns) "")
+          (let ((remaining (* (length all-rows) (length columns))))
+            (dolist (row all-rows)
+              (dolist (cell row)
+                (delete-horizontal-space)
+                (insert cell)
+                (setq remaining (1- remaining))
+                (unless (zerop remaining)
+                  (markdown-table-forward-cell)))))
+          (goto-char start)
+          (markdown-table-align))
+        (buffer-substring-no-properties (point-min) (point-max))))))
+
+(defun skiff--usage-merge-table (table records columns)
+  "Render historical TABLE followed by new RECORDS using COLUMNS.
+TABLE is nil or a value returned by `skiff--usage-read-table'.
+RECORDS are in chronological order.
+
+Discard removed historical fields and leave newly added fields blank.
+Preserve retained historical cells without escaping them again.
+Return an empty string when COLUMNS is nil."
+  (skiff--usage-check-columns columns)
+  (if (null columns)
+      ""
+    (let ((rows
+           (append
+            (skiff--usage-project-rows table columns)
+            (mapcar
+             (lambda (record)
+               (mapcar
+                (lambda (column)
+                  (skiff--usage-cell record column))
+                columns))
+             records))))
+      (skiff--usage-render-rows rows columns))))
 
 ;;;; Request Handling
 
