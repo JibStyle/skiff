@@ -76,6 +76,23 @@ The model column contains a best-effort label, not a verified model ID."
      (const total-tokens)
      (const elapsed-seconds))))
 
+(defcustom skiff-nested-markdown-policy 'render
+  "How to handle recursively embedded Markdown.
+`render' prevents recursive Markdown native fontification in Skiff
+buffers without changing text.
+`strip-on-copy' removes Markdown language labels that would introduce
+recursive Markdown fontification when copying a Markdown document.
+`none' leaves rendering and copied text unchanged.
+
+This option does not disable native fontification of other languages.
+Changes do not rewrite existing transcript text."
+  :group 'skiff
+  :type '(choice
+          (const :tag "Guard rendering without changing text" render)
+          (const :tag "Strip nested Markdown labels when copying"
+                 strip-on-copy)
+          (const :tag "Do nothing" none)))
+
 ;;;; Mode and Keymap
 
 (defvar skiff-mode-map
@@ -89,9 +106,12 @@ The model column contains a best-effort label, not a verified model ID."
   "Keymap for `skiff-mode'.")
 
 (define-minor-mode skiff-mode
-  "Minor mode for LLM interaction in markdown buffer."
+  "Minor mode for LLM interaction in a Markdown buffer."
   :lighter " Skiff"
-  :group 'skiff)
+  :group 'skiff
+  (if skiff-mode
+      (add-hook 'post-command-hook #'skiff--refresh-after-yank nil t)
+    (remove-hook 'post-command-hook #'skiff--refresh-after-yank t)))
 
 ;;;; Commands
 
@@ -139,7 +159,9 @@ The model column contains a best-effort label, not a verified model ID."
 
 (defun skiff-copy-code-as-kill (&optional beg end omit-language)
   "Copy region BEG to END, or buffer, as a fenced Markdown code block.
-With a prefix argument, omit the language identifier."
+With a prefix argument, omit the language identifier.
+Under `strip-on-copy', strip top-level Markdown fence labels from
+the copied content only when the new wrapper is Markdown-labeled."
   (interactive
    (list (when (use-region-p) (region-beginning))
          (when (use-region-p) (region-end))
@@ -147,7 +169,14 @@ With a prefix argument, omit the language identifier."
   (skiff--copy-markdown-as-kill
    beg end
    (lambda (content)
-     (skiff--markdown-code-block content omit-language))
+     (skiff--markdown-code-block
+      (if (and (eq skiff-nested-markdown-policy 'strip-on-copy)
+               (not omit-language)
+               (skiff--markdown-language-p
+                (skiff--markdown-gfm-language)))
+          (skiff--strip-markdown-fence-labels content)
+        content)
+      omit-language))
    "a fenced code block"))
 
 (defun skiff-copy-preformatted-as-kill (&optional beg end)
@@ -212,6 +241,44 @@ Choose its major mode from the fence's language label."
       (read-only-mode 1))
     (pop-to-buffer buffer)))
 
+(defun skiff-refresh-markdown (&optional beg end)
+  "Rebuild Markdown syntax properties and fontification.
+Refresh BEG through END, including neighboring lines.  With no bounds,
+explicitly refresh the whole buffer.
+
+Keep the buffer widened so enclosing fences remain visible to the
+parser.  Emacs and Markdown may extend the requested region or parse
+earlier text; this is not isolation from malformed history.
+
+Do not change buffer text or restart either mode."
+  (interactive)
+  (unless (derived-mode-p 'markdown-mode)
+    (user-error "This command requires a Markdown-derived mode"))
+  (unless (eq (null beg) (null end))
+    (error "Supply both BEG and END, or neither"))
+  (save-excursion
+    (save-restriction
+      (widen)
+      (save-match-data
+        (let* ((start
+                (if beg
+                    (progn
+                      (goto-char (min beg end))
+                      (line-beginning-position 0))
+                  (point-min)))
+               (finish
+                (if end
+                    (progn
+                      (goto-char (max beg end))
+                      (line-beginning-position 3))
+                  (point-max))))
+          ;; Keep neighboring lines for fence and setext-heading changes.
+          ;; The installed syntax/font-lock extension hooks handle context.
+          (syntax-ppss-flush-cache start)
+          (syntax-propertize finish)
+          (font-lock-flush start finish)
+          (font-lock-ensure start finish))))))
+
 ;;;; Request State
 
 (defvar-local skiff--request-conversation-start nil
@@ -233,6 +300,38 @@ Choose its major mode from the fence's language label."
   "Identity of the active request sequence, including title generation.")
 
 ;;;; Markdown
+
+(defvar skiff--markdown-render-context nil
+  "Dynamic native-render context originating in Skiff.
+Nil means outside guarded rendering, `skiff' means guarded rendering
+without an active Markdown render, and `markdown' means one is active.
+This must not be buffer-local: Markdown switches scratch buffers.")
+
+(defun skiff--guard-markdown-native-render (original lang start end)
+  "Call ORIGINAL with LANG, START and END, guarding Markdown recursion.
+Only rendering originating in Skiff under the `render' policy starts
+a guarded context.  Other-language native highlighting is unchanged."
+  (if (not (or skiff--markdown-render-context
+               (and (bound-and-true-p skiff-mode)
+                    (eq skiff-nested-markdown-policy 'render))))
+      (funcall original lang start end)
+    (let* ((mode
+            (save-match-data
+              (if lang
+                  (markdown-get-lang-mode lang)
+                markdown-fontify-code-block-default-mode)))
+           (markdownp
+            (and mode (provided-mode-derived-p mode 'markdown-mode))))
+      (unless (and markdownp
+                   (eq skiff--markdown-render-context 'markdown))
+        (let ((skiff--markdown-render-context
+               (if markdownp
+                   'markdown
+                 (or skiff--markdown-render-context 'skiff))))
+          (funcall original lang start end))))))
+
+(advice-add 'markdown-fontify-code-block-natively :around
+            #'skiff--guard-markdown-native-render)
 
 (defun skiff--markdown-up-to-level (level)
   "Move up to heading at LEVEL."
@@ -315,6 +414,44 @@ defaulting to `major-mode'."
                   (car (rassq base markdown-code-lang-modes))))
          (string-remove-suffix "-mode" (symbol-name base))))))
 
+(defun skiff--markdown-language-p (language)
+  "Return non-nil if LANGUAGE resolves to a Markdown-derived mode."
+  (save-match-data
+    (let ((mode (and language (markdown-get-lang-mode language))))
+      (and mode (provided-mode-derived-p mode 'markdown-mode)))))
+
+(defun skiff--strip-markdown-fence-labels (content)
+  "Return CONTENT with outermost Markdown fence labels removed.
+Use Markdown syntax properties to leave opaque fenced contents alone.
+Preserve fence delimiters, whitespace, other info, and block contents.
+Only consider opening fences indented by fewer than four columns."
+  (with-temp-buffer
+    (markdown-mode)
+    (insert content)
+    (syntax-propertize (point-max))
+    (let (labels)
+      (goto-char (point-min))
+      (while (re-search-forward "^[ \t]*\\(?:`\\{3,\\}\\|~\\{3,\\}\\)"
+                                nil t)
+        (let* ((bol (line-beginning-position))
+               (data (or (get-text-property bol 'markdown-gfm-block-begin)
+                         (get-text-property
+                          bol 'markdown-tilde-fence-begin))))
+          (when (and data (< (current-indentation) 4))
+            (save-match-data
+              (set-match-data data)
+              (let ((beg (match-beginning 3))
+                    (end (match-end 3)))
+                (when (and beg end
+                           (skiff--markdown-language-p
+                            (string-remove-prefix
+                             "." (buffer-substring-no-properties beg end))))
+                  (push (cons beg end) labels)))))))
+      ;; Ranges are in reverse document order; earlier offsets stay valid.
+      (dolist (bounds labels)
+        (delete-region (car bounds) (cdr bounds)))
+      (buffer-substring-no-properties (point-min) (point-max)))))
+
 (defun skiff--copy-markdown-as-kill (beg end formatter description)
   "Copy BEG to END, or accessible buffer, using FORMATTER.
 DESCRIPTION names the formatting in the confirmation message."
@@ -384,6 +521,20 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
               (insert ?\n)
               (fill-paragraph)
               (delete-char -1))))))))
+
+(defun skiff--refresh-after-yank ()
+  "Refresh the inserted region after `yank' or `yank-pop'."
+  (when (and skiff-mode
+             (derived-mode-p 'markdown-mode)
+             (memq this-command '(yank yank-pop))
+             (mark t))
+    (condition-case err
+        (skiff-refresh-markdown
+         (min (point) (mark t))
+         (max (point) (mark t)))
+      (error
+       (message "Skiff: Markdown refresh failed: %s"
+                (error-message-string err))))))
 
 ;;;; Conversation Parsing
 

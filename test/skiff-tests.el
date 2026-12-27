@@ -760,3 +760,94 @@
        (skiff--usage-write
         target '((:input-tokens 10)) '(input-tokens)))
       (should (equal before (buffer-string))))))
+
+(ert-deftest skiff-markdown-render-guard ()
+  (dolist (policy '(render strip-on-copy none))
+    (dolist (enabled '(nil t))
+      (with-temp-buffer
+        (markdown-mode)
+        (setq-local skiff-mode enabled)
+        (let ((skiff-nested-markdown-policy policy)
+              (markdown-code-lang-modes '(("derived" . gfm-mode)))
+              calls)
+          (should-error
+           (skiff--guard-markdown-native-render
+            (lambda (&rest _)
+              (with-temp-buffer
+                (dolist (lang '("derived" "emacs-lisp"))
+                  (skiff--guard-markdown-native-render
+                   (lambda (language &rest _) (push language calls))
+                   lang 1 1)))
+              (error "Deliberate failure"))
+            "markdown" 1 1))
+          (should-not skiff--markdown-render-context)
+          (should
+           (equal (reverse calls)
+                  (if (and enabled (eq policy 'render))
+                      '("emacs-lisp")
+                    '("derived" "emacs-lisp")))))))))
+
+(ert-deftest skiff-markdown-nested-language-contrast ()
+  (dolist (language '("markdown" "emacs-lisp" ""))
+    (with-temp-buffer
+      (markdown-mode)
+      (skiff-mode 1)
+      (let ((skiff-nested-markdown-policy 'render)
+            (markdown-fontify-code-blocks-natively t)
+            (markdown-fontify-code-block-default-mode nil)
+            (text (concat "````markdown\n\n```" language
+                          "\n(message \"ok\")\n```\n\n````\n")))
+        (insert text)
+        (skiff-refresh-markdown)
+        (should (equal text (buffer-substring-no-properties
+                             (point-min) (point-max))))
+        (goto-char (point-min))
+        (search-forward "\"ok")
+        (let ((faces (flatten-tree
+                      (list (get-text-property (- (point) 2) 'face)))))
+          (should (memq 'markdown-code-face faces))
+          (when (equal language "emacs-lisp")
+            (should (memq 'font-lock-string-face faces))))))))
+
+(ert-deftest skiff-markdown-strip-on-copy ()
+  (let* ((opaque
+          (concat "~~~~elisp\n```markdown\nopaque\n```\n~~~~\n\n"
+                  "````\n```markdown\nalso opaque\n```\n````\n\n"))
+         (content
+          (concat "```markdown\n# Heading\n```\n\n"
+                  "~~~derived\nbody\n~~~\n\n" opaque))
+         (stripped
+          (concat "```\n# Heading\n```\n\n"
+                  "~~~\nbody\n~~~\n\n" opaque))
+         (markdown-code-lang-modes
+          (cons '("derived" . gfm-mode) markdown-code-lang-modes))
+         (kill-ring nil)
+         (kill-ring-yank-pointer nil))
+    (dolist (policy '(render strip-on-copy none))
+      (dolist (language '("markdown" "derived" "elisp" nil))
+        (dolist (omit '(nil t))
+          (with-temp-buffer
+            (markdown-mode)
+            (insert content)
+            (set-buffer-modified-p nil)
+            (let ((skiff-nested-markdown-policy policy)
+                  (inhibit-message t)
+                  (message-log-max nil))
+              (cl-letf (((symbol-function 'skiff--markdown-gfm-language)
+                         (lambda (&optional _) language)))
+                (let ((expected
+                       (skiff--markdown-code-block
+                        (if (and (eq policy 'strip-on-copy)
+                                 (member language '("markdown" "derived"))
+                                 (not omit))
+                            stripped
+                          content)
+                        omit)))
+                  (skiff-copy-code-as-kill (point-min) (point-max) omit)
+                  (should (equal (car kill-ring) expected)))
+                (should (string-search
+                         "```markdown\n"
+                         (skiff--markdown-code-block content)))))
+            (should (equal content (buffer-substring-no-properties
+                                    (point-min) (point-max))))
+            (should-not (buffer-modified-p))))))))
