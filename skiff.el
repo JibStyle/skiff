@@ -1255,9 +1255,11 @@ accounting even if persistence fails."
         (skiff--usage-finish 'completed)
         (when skiff-normalize-responses
           (skiff--request-progress "normalizing response...")
+          (undo-boundary)
           (skiff--conversation-normalize
            skiff--request-assistant-start
-           skiff--request-conversation-end))
+           skiff--request-conversation-end)
+          (undo-boundary))
         (when skiff-generate-titles
           (skiff--request-progress "preparing title request...")
           (setq skiff--request-messages
