@@ -322,8 +322,9 @@ a guarded context.  Other-language native highlighting is unchanged."
                 markdown-fontify-code-block-default-mode)))
            (markdownp
             (and mode (provided-mode-derived-p mode 'markdown-mode))))
-      (unless (and markdownp
-                   (eq skiff--markdown-render-context 'markdown))
+      (if (and markdownp
+               (eq skiff--markdown-render-context 'markdown))
+          (add-text-properties start end '(face markdown-pre-face))
         (let ((skiff--markdown-render-context
                (if markdownp
                    'markdown
@@ -426,7 +427,10 @@ Use Markdown syntax properties to leave opaque fenced contents alone.
 Preserve fence delimiters, whitespace, other info, and block contents.
 Only consider opening fences indented by fewer than four columns."
   (with-temp-buffer
-    (markdown-mode)
+    (let ((markdown-fontify-code-blocks-natively nil))
+      (delay-mode-hooks
+        (markdown-mode)))
+    (setq-local markdown-fontify-code-blocks-natively nil)
     (insert content)
     (syntax-propertize (point-max))
     (let (labels)
