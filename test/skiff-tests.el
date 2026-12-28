@@ -851,3 +851,73 @@
             (should (equal content (buffer-substring-no-properties
                                     (point-min) (point-max))))
             (should-not (buffer-modified-p))))))))
+
+(ert-deftest skiff-conversation-titles-command ()
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "# Conversation\n\n## User\n\nhelo\n\n"
+            "## Assistant\n\nHello\n\n## User\n\n")
+    (goto-char (point-min))
+    (let ((skiff-log-usage nil)
+          (inhibit-message t)
+          (message-log-max nil)
+          callback)
+      (cl-letf
+          (((symbol-function
+             'skiff--llm-send-conversation-title-request)
+            (lambda (messages success &optional _usage)
+              (should (equal messages '("helo" "Hello" "")))
+              (setq callback success)
+              'title-handle)))
+        (skiff-generate-conversation-titles)
+        (should (eq skiff--request 'title-handle))
+        ;; Content-only edits while waiting must survive application.
+        (search-forward "helo")
+        (insert "!")
+        (funcall
+         callback
+         (concat "{\"conversation-title\":\"Greeting\","
+                 "\"message-titles\":[\"Question\",\"Reply\",\"Unused\"]}"))
+        (should-not skiff--request-token)
+        (should-not skiff--request)
+        (should
+         (equal (buffer-string)
+                (concat "# Greeting\n\n## Question\n\nhelo!\n\n"
+                        "## Reply\n\nHello\n\n## User\n\n")))))))
+
+(ert-deftest skiff-conversation-titles-validation ()
+  (should
+   (equal
+    (skiff--llm-parse-conversation-titles
+     "{\"conversation-title\":\"C\",\"message-titles\":[\"U\",null]}"
+     2 t)
+    '("C" "U")))
+  (dolist (text
+           '("{\"conversation-title\":\"C\",\"message-titles\":[]}"
+             "{\"conversation-title\":\"\",\"message-titles\":[\"U\"]}"
+             "{\"conversation-title\":\"C\",\"message-titles\":[null]}"
+             "{\"conversation-title\":\"C\",\"message-titles\":[\"a\\nb\"]}"))
+    (with-temp-buffer
+      (markdown-mode)
+      (insert "# Conversation\n\n## User\n\nhi\n")
+      (let ((start (copy-marker (point-min)))
+            (end (copy-marker (point-max) t))
+            (before (buffer-string)))
+        (should-error
+         (skiff--conversation-set-all-titles
+          start end 1
+          (skiff--llm-parse-conversation-titles text 1 nil)))
+        (should (equal before (buffer-string)))))))
+
+(ert-deftest skiff-conversation-titles-changed-count ()
+  (with-temp-buffer
+    (markdown-mode)
+    (insert "# Conversation\n\n## User\n\nhi\n")
+    (let ((start (copy-marker (point-min)))
+          (end (copy-marker (point-max) t)))
+      (goto-char (point-max))
+      (insert "\n## Assistant\n\nAdded while waiting.\n")
+      (let ((before (buffer-string)))
+        (should-error
+         (skiff--conversation-set-all-titles start end 1 '("C" "U")))
+        (should (equal before (buffer-string)))))))

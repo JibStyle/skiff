@@ -1,4 +1,4 @@
-# Skiff
+# Skiff: human-controlled Markdown chat
 
 Skiff is a lightweight Emacs LLM frontend built around editable Markdown.
 Conversations are ordinary text: save them, search them, version them, share
@@ -50,8 +50,11 @@ enable `skiff-mode` to resume. Edits to history affect subsequent requests.
 ## Options and limitations
 
 - `skiff-system-prompt-file`: optional prompt file; nil disables it.
-- `skiff-generate-titles`: enabled by default; generates titles after answers.
-  This makes an extra request and can overwrite manually edited headings.
+- `skiff-generate-titles`: disabled by default; optionally generates titles
+  after each answer, making an extra request and replacing existing headings.
+- `M-x skiff-generate-conversation-titles`: one request to retitle the current
+  conversation and all messages, except a trailing empty User placeholder.
+  Replaces manual titles.
 - `skiff-message-title-length`: requested title length, not a hard limit.
 - `skiff-normalize-responses`: enabled by default; demotes response headings
   and fills text when `auto-fill-function` is enabled. Formatting may change.
@@ -59,11 +62,11 @@ enable `skiff-mode` to resume. Edits to history affect subsequent requests.
   conversation preambles; disabled by default.
 
 Each send transmits the selected conversation and configured system prompt.
-Title requests additionally include the completed answer. There is no automatic
-history reduction, token-budget enforcement, or spending cap. Provider charges
-and privacy terms apply; local transcripts may also contain sensitive data.
+On-demand title requests transmit all message contents; automatic title
+requests also include the completed answer. There is no automatic history
+reduction, token-budget enforcement, or spending cap. Provider charges and
+privacy terms apply; local transcripts may also contain sensitive data.
 
 Only one request sequence may run per buffer. Avoid editing active response
 regions. Maintain document structure manually, especially after cancellation or
-errors. No tool execution, multimodal UI, or automated test suite is currently
-provided.
+errors. No tool execution or multimodal UI is currently provided.
