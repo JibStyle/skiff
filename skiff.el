@@ -560,27 +560,6 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
     "\n")
    "\n"))
 
-(defun skiff--markdown-fix-list-fill-code-block (beg end)
-  "Fix list item fill when followed by code block between BEG and END."
-  (with-restriction beg end
-    (save-excursion
-      (goto-char (point-min))
-      (atomic-change-group
-        (while (re-search-forward "\n *```.*\n" nil t)
-          (goto-char (match-beginning 0))
-          (save-excursion
-            (save-match-data
-              (insert ?\n)
-              (forward-char -1)
-              (fill-paragraph)
-              (delete-char 1)))
-          (goto-char (match-end 0))
-          (save-excursion
-            (save-match-data
-              (insert ?\n)
-              (fill-paragraph)
-              (delete-char -1))))))))
-
 (defun skiff--refresh-after-yank ()
   "Refresh the inserted region after `yank' or `yank-pop'."
   (when (and skiff-mode
@@ -688,23 +667,43 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
   (markdown-insert-header 2 "Assistant")
   (skiff--conversation-ensure-four-newlines))
 
-(defun skiff--conversation-normalize (beg end)
-  "Normalize assistant response text between BEG and END."
+(defun skiff--markdown-fill-prose (beg end)
+  "Fill prose between BEG and END without changing code block lines.
+Use Markdown syntax detection and narrow each prose region so filling
+cannot cross a code boundary."
   (save-excursion
-    (syntax-propertize end)
-    (skiff--conversation-ensure-content-levels beg end)
-    (when auto-fill-function
-      (fill-region beg end)
-      ;; (skiff--markdown-fix-list-fill-code-block beg end)
-      )
-    (goto-char end)
-    ;; (while (> (point) beg)
-    ;;   (when (markdown-table-at-point-p)
-    ;;     (markdown-table-align))
-    ;;   (markdown-backward-block))
-    ;; (font-lock-flush beg end)
-    ;; (font-lock-ensure beg end)
-    ))
+    (save-restriction
+      (narrow-to-region beg end)
+      (syntax-propertize (point-max))
+      (goto-char (point-min))
+      (let (start regions)
+        (while (not (eobp))
+          (if (markdown-code-block-at-point-p)
+              (when start
+                (push (cons start (point)) regions)
+                (setq start nil))
+            (unless start
+              (setq start (point))))
+          (forward-line 1))
+        (when start
+          (push (cons start (point-max)) regions))
+        ;; Fill backward so edits cannot invalidate earlier positions.
+        (dolist (region regions)
+          (save-restriction
+            (narrow-to-region (car region) (cdr region))
+            (fill-region (point-min) (point-max))))))))
+
+(defun skiff--conversation-normalize (beg end)
+  "Normalize assistant response text between BEG and END.
+Demote headings and, when filling is enabled, fill only prose."
+  (save-excursion
+    (save-restriction
+      (narrow-to-region beg end)
+      (syntax-propertize (point-max))
+      (skiff--conversation-ensure-content-levels
+       (point-min) (point-max))
+      (when auto-fill-function
+        (skiff--markdown-fill-prose (point-min) (point-max))))))
 
 (defun skiff--conversation-set-titles
     (conversation-title user-title assistant-title)

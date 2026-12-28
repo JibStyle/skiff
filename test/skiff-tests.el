@@ -921,3 +921,72 @@
         (should-error
          (skiff--conversation-set-all-titles start end 1 '("C" "U")))
         (should (equal before (buffer-string)))))))
+
+(ert-deftest skiff-normalize-preserves-fenced-code ()
+  (dolist
+      (text
+       (list
+        "Paragraph.\n\n```\n- Foo\n```"
+        (concat "1. See the following code:\n"
+                "   ```json\n"
+                "   {\n"
+                "     \"foo\": \"bar\"\n"
+                "   }\n"
+                "   ```\n"
+                "   The code has such and such effect.")
+        "Paragraph.\n\n~~~text\n- Foo\n~~~"
+        "````markdown\n```\n- Foo\n```\n````"))
+    (dolist (enabled '(nil t))
+      (dolist (newline '("" "\n"))
+        (dolist (markers '(nil t))
+          (with-temp-buffer
+            (delay-mode-hooks (markdown-mode))
+            (setq-local markdown-fontify-code-blocks-natively nil)
+            (let* ((prefix "# Conversation\n\n## Assistant\n\n")
+                   (suffix "\n\n## User\n\nUntouched.\n")
+                   (body (concat text newline))
+                   (expected (concat prefix body suffix))
+                   (fill-column 70)
+                   (auto-fill-function
+                    (when enabled #'do-auto-fill)))
+              (insert prefix)
+              (let ((beg (point)))
+                (insert body)
+                (let ((end (point)))
+                  (insert suffix)
+                  (skiff--conversation-normalize
+                   (if markers (copy-marker beg) beg)
+                   (if markers (copy-marker end t) end))))
+              (should
+               (equal expected
+                      (buffer-substring-no-properties
+                       (point-min) (point-max)))))))))))
+
+(ert-deftest skiff-normalize-fills-prose-around-list-code ()
+  (with-temp-buffer
+    (delay-mode-hooks (markdown-mode))
+    (setq-local markdown-fontify-code-blocks-natively nil)
+    (let* ((before
+            (concat "1. This introductory sentence has enough words "
+                    "to require wrapping before the code."))
+           (code "   ```text\n   # Literal heading\n   - Foo\n   ```\n")
+           (after
+            (concat "   This concluding sentence has enough words "
+                    "to require wrapping after the code."))
+           (suffix "\n\n## User\n\nUntouched.\n")
+           (fill-column 40)
+           (auto-fill-function #'do-auto-fill))
+      (insert "# Conversation\n\n## Assistant\n\n")
+      (let ((beg (point)))
+        (insert "# Heading\n\n" before "\n" code after)
+        (let ((end (point)))
+          (insert suffix)
+          ;; Integer bounds must survive heading demotion.
+          (skiff--conversation-normalize beg end)))
+      (let ((result (buffer-substring-no-properties
+                     (point-min) (point-max))))
+        (should (string-search "### Heading\n" result))
+        (should (string-search code result))
+        (should-not (string-search before result))
+        (should-not (string-search after result))
+        (should (string-suffix-p suffix result))))))

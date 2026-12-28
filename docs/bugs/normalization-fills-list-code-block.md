@@ -1,6 +1,9 @@
 # Response normalization collapses fenced code blocks inside list items
 
-Status: Open
+Status: Resolved
+
+The fix fills prose in narrowed regions that exclude code blocks.
+Regression tests pass for the reported reproduction.
 
 ## Summary
 

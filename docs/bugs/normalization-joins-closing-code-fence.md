@@ -1,5 +1,10 @@
 # Response normalization joins a closing code fence to a list item
 
+Status: Resolved
+
+The fix fills prose in narrowed regions that exclude code blocks.
+Regression tests pass for the reported reproduction.
+
 ## Summary
 
 `skiff--conversation-normalize` joins a closing code fence onto the preceding
