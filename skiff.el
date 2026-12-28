@@ -691,6 +691,7 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
 (defun skiff--conversation-normalize (beg end)
   "Normalize assistant response text between BEG and END."
   (save-excursion
+    (syntax-propertize end)
     (skiff--conversation-ensure-content-levels beg end)
     (when auto-fill-function
       (fill-region beg end)
