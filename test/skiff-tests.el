@@ -1035,3 +1035,55 @@ Private usage text.\n<!-- /skiff:message-metadata -->\n\n"))
      (string-search
       "Known total"
       (skiff--usage-render (list answer) columns)))))
+
+(ert-deftest skiff-shell-command-copy-smoke ()
+  (dolist (shell '("/bin/bash" "/bin/sh" "/unknown-shell"))
+    (dolist (enabled '(nil t))
+      (with-temp-buffer
+        (let ((shell-file-name shell)
+              (skiff-copy-shell-command enabled)
+              (inhibit-message t)
+              (message-log-max nil)
+              (language
+               (cdr (assoc shell '(("/bin/bash" . "bash")
+                                   ("/bin/sh" . "sh")))))
+              copied)
+          ;; Simulate output preparation, then async mode initialization.
+          (skiff--capture-shell-command
+           (lambda (_command &rest _args)
+             (skiff--note-shell-output-buffer #'erase-buffer)
+             (delay-mode-hooks (fundamental-mode))
+             (insert "result\n"))
+           "date \t& \t")
+          (should (equal skiff--shell-command-text
+                         (when enabled "date")))
+          (should (equal skiff--shell-command-language
+                         (when enabled language)))
+          (cl-letf (((symbol-function 'kill-new)
+                     (lambda (text &rest _) (setq copied text)))
+                    ((symbol-function 'skiff--markdown-gfm-language)
+                     (lambda (&optional _) "text")))
+            (dolist (omit '(nil t))
+              (skiff-copy-code-as-kill nil nil omit)
+              (should
+               (equal
+                copied
+                (concat
+                 "### `" (buffer-name) "`\n\n"
+                 (when enabled
+                   (concat
+                    "Command:\n\n```"
+                    (unless omit language)
+                    "\ndate\n```\n\nOutput:\n\n"))
+                 "```" (unless omit "text") "\nresult\n```\n"))))
+            ;; Region copies must not acquire command context.
+            (skiff-copy-code-as-kill (point-min) (point-max))
+            (should (equal copied "```text\nresult\n```\n"))
+            ;; Disabling the option also hides already-captured context.
+            (let ((skiff-copy-shell-command nil))
+              (skiff-copy-code-as-kill)
+              (should
+               (equal copied
+                      (concat "### `" (buffer-name)
+                              "`\n\n```text\nresult\n```\n")))))
+          (should (equal (buffer-string) "result\n")))))))

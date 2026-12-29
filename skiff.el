@@ -95,6 +95,19 @@ Changes do not rewrite existing transcript text."
                  strip-on-copy)
           (const :tag "Do nothing" none)))
 
+(defcustom skiff-copy-shell-command nil
+  "Whether whole-buffer fenced copies include the shell command.
+Affect only `skiff-copy-code-as-kill', not region copies or other copy
+formats.
+
+Capture commands run through `shell-command', including
+`async-shell-command', while this option is non-nil. Omit the command
+when previously preserved output makes attribution ambiguous.
+
+Commands may contain credentials. Review copied text before sharing."
+  :group 'skiff
+  :type 'boolean)
+
 ;;;; Mode and Keymap
 
 (defvar skiff-mode-map
@@ -216,6 +229,8 @@ is not detected.  Do not save the buffer."
 (defun skiff-copy-code-as-kill (&optional beg end omit-language)
   "Copy region BEG to END, or buffer, as a fenced Markdown code block.
 With a prefix argument, omit the language identifier.
+For whole-buffer copies, include a captured shell command when
+`skiff-copy-shell-command' is non-nil.
 Under `strip-on-copy', strip top-level Markdown fence labels from
 the copied content only when the new wrapper is Markdown-labeled."
   (interactive
@@ -225,14 +240,28 @@ the copied content only when the new wrapper is Markdown-labeled."
   (skiff--copy-markdown-as-kill
    beg end
    (lambda (content)
-     (skiff--markdown-code-block
-      (if (and (eq skiff-nested-markdown-policy 'strip-on-copy)
-               (not omit-language)
-               (skiff--markdown-language-p
-                (skiff--markdown-gfm-language)))
-          (skiff--strip-markdown-fence-labels content)
-        content)
-      omit-language))
+     (let ((commandp
+            (and skiff-copy-shell-command
+                 (not (and beg end))
+                 skiff--shell-command-text)))
+       (concat
+        (when commandp
+          (concat
+           "Command:\n\n"
+           (skiff--markdown-code-block
+            skiff--shell-command-text
+            (or omit-language
+                (null skiff--shell-command-language))
+            skiff--shell-command-language)
+           "\nOutput:\n\n"))
+        (skiff--markdown-code-block
+         (if (and (eq skiff-nested-markdown-policy 'strip-on-copy)
+                  (not omit-language)
+                  (skiff--markdown-language-p
+                   (skiff--markdown-gfm-language)))
+             (skiff--strip-markdown-fence-labels content)
+           content)
+         omit-language))))
    "a fenced code block"))
 
 (defun skiff-copy-preformatted-as-kill (&optional beg end)
@@ -354,6 +383,73 @@ Do not change buffer text or restart either mode."
 
 (defvar-local skiff--request-token nil
   "Identity of the active request sequence, including title generation.")
+
+;;;; Shell Command Context
+
+(defvar-local skiff--shell-command-language nil
+  "Markdown language for the captured command, or nil if unknown.")
+
+(defun skiff--shell-command-language (shell)
+  "Return a Markdown language for executable SHELL, or nil if unknown.
+Recognize executable basenames, including a Windows .exe suffix.
+Do not resolve symlinks or execute the shell."
+  (when (stringp shell)
+    (let ((name
+           (string-remove-suffix
+            ".exe" (file-name-nondirectory shell))))
+      (cdr (assoc name
+                  '(("bash" . "bash")
+                    ("sh" . "sh")
+                    ("dash" . "sh")
+                    ("ash" . "sh")
+                    ("ksh" . "ksh")
+                    ("mksh" . "ksh")
+                    ("zsh" . "zsh")
+                    ("fish" . "fish")
+                    ("csh" . "csh")
+                    ("tcsh" . "tcsh")
+                    ("powershell" . "powershell")
+                    ("pwsh" . "powershell")))))))
+
+(defvar-local skiff--shell-command-text nil
+  "Command associated with this buffer's shell output, or nil.")
+
+(defvar skiff--shell-command-capture nil
+  "Dynamic capture record: command followed by prepared output buffers.")
+
+(defun skiff--capture-shell-command (original command &rest args)
+  "Call ORIGINAL with COMMAND and ARGS, tracking its output buffers."
+  (let ((skiff--shell-command-capture (list command))
+        (capturep skiff-copy-shell-command)
+        (language (skiff--shell-command-language shell-file-name))
+        (text
+         (replace-regexp-in-string
+          "[ \t]*&[ \t]*\\'" ""
+          (substring-no-properties command))))
+    (prog1 (apply original command args)
+      (when capturep
+        (dolist (buffer (cdr skiff--shell-command-capture))
+          (when (buffer-live-p buffer)
+            (with-current-buffer buffer
+              (setq skiff--shell-command-text text
+                    skiff--shell-command-language language))))))))
+
+(defun skiff--note-shell-output-buffer (original &rest args)
+  "Call ORIGINAL with ARGS and note a cleared shell output buffer."
+  (prog1 (apply original args)
+    (when (and skiff--shell-command-capture
+               (not (car args)))
+      ;; Invalidate old metadata even when capture is disabled.
+      (setq skiff--shell-command-text nil
+            skiff--shell-command-language nil)
+      ;; Preserved output cannot be attributed to just this command.
+      (when (zerop (buffer-size))
+        (cl-pushnew (current-buffer)
+                    (cdr skiff--shell-command-capture))))))
+
+(advice-add 'shell-command :around #'skiff--capture-shell-command)
+(advice-add 'shell-command-save-pos-or-erase :around
+            #'skiff--note-shell-output-buffer)
 
 ;;;; Markdown
 
@@ -532,9 +628,11 @@ DESCRIPTION names the formatting in the confirmation message."
              description
              (length result))))
 
-(defun skiff--markdown-code-block (content &optional omit-language)
+(defun skiff--markdown-code-block
+    (content &optional omit-language language)
   "Wrap CONTENT in a fenced code block.
-When OMIT-LANGUAGE is non-nil, omit the language identifier."
+When OMIT-LANGUAGE is non-nil, omit the language identifier. Otherwise
+use LANGUAGE, or infer it when LANGUAGE is nil."
   (let ((fence-length 3)
         (start 0))
     (save-match-data
@@ -546,7 +644,7 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
     (let ((fence (make-string fence-length ?`)))
       (concat fence
               (unless omit-language
-                (skiff--markdown-gfm-language))
+                (or language (skiff--markdown-gfm-language)))
               "\n"
               content
               (unless (string-suffix-p "\n" content) "\n")
