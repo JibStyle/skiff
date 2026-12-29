@@ -1087,3 +1087,77 @@ Private usage text.\n<!-- /skiff:message-metadata -->\n\n"))
                       (concat "### `" (buffer-name)
                               "`\n\n```text\nresult\n```\n")))))
           (should (equal (buffer-string) "result\n")))))))
+
+(ert-deftest skiff-summary-title-paths ()
+  (dolist (command '(skiff-generate-conversation-titles skiff-send))
+    (dolist (enabled '(nil t))
+      (with-temp-buffer
+        (markdown-mode)
+        (insert "# Old\n\n**Summary** Old summary.\n\n"
+                "Notes stay.\n\n## User\n\nQuestion\n")
+        (goto-char (point-min))
+        (let ((skiff-generate-conversation-summary enabled)
+              (skiff-generate-titles t)
+              (skiff-log-usage nil)
+              (skiff-normalize-responses nil)
+              (inhibit-message t)
+              (message-log-max nil)
+              (summary "New summary."))
+          (cl-letf
+              (((symbol-function 'skiff--llm-provider)
+                (lambda () 'test-provider))
+               ((symbol-function 'skiff--llm-context)
+                (lambda () nil))
+               ((symbol-function 'llm-chat-streaming)
+                (lambda (_provider _prompt _partial success &rest _)
+                  (funcall success "Answer")))
+               ((symbol-function 'llm-chat-async)
+                (lambda (_provider _prompt success &rest _)
+                  (funcall
+                   success
+                   (json-encode
+                    `((conversation-title . "Conversation")
+                      (user-title . "Question")
+                      (assistant-title . "Answer")
+                      (message-titles . ["Question"])
+                      (conversation-summary . ,summary)))))))
+            (funcall command)
+            (setq summary "Latest summary.")
+            (funcall command)
+            (should-not skiff--request-token)
+            (should
+             (string-search
+              (if enabled
+                  "**Summary** Latest summary.\n\n"
+                "**Summary** Old summary.\n\n")
+              (buffer-string)))
+            (should (string-search "Notes stay.\n\n" (buffer-string)))
+            (should (= (count-matches "^\\*\\*Summary\\*\\*"
+                                      (point-min) (point-max))
+                       1))))))))
+
+(ert-deftest skiff-register-copy-formats ()
+  (with-temp-buffer
+    (insert "Content\n")
+    (let ((register-alist nil)
+          (kill-ring '("Keep"))
+          (kill-ring-yank-pointer nil)
+          (inhibit-message t)
+          (message-log-max nil))
+      (dolist (pair
+               '((skiff-copy-code-as-kill . skiff-copy-code-to-register)
+                 (skiff-copy-preformatted-as-kill
+                  . skiff-copy-preformatted-to-register)
+                 (skiff-copy-quote-as-kill . skiff-copy-quote-to-register)))
+        (dolist (regionp '(nil t))
+          (let ((beg (when regionp (point-min)))
+                (end (when regionp (point-max))))
+            (funcall (car pair) beg end)
+            (let ((expected (car kill-ring))
+                  (before kill-ring))
+              (set-register ?s "Replace me")
+              (cl-letf (((symbol-function 'kill-new)
+                         (lambda (&rest _) (ert-fail "Called kill-new"))))
+                (funcall (cdr pair) ?s beg end))
+              (should (equal (get-register ?s) expected))
+              (should (eq kill-ring before)))))))))

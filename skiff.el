@@ -4,6 +4,7 @@
 (require 'markdown-mode)
 (require 'cl-lib)
 (require 'json)
+(require 'register)
 
 ;;;; Customization
 
@@ -26,6 +27,17 @@
 
 (defcustom skiff-generate-titles nil
   "Whether to generate titles after each completed assistant response."
+  :group 'skiff
+  :type 'boolean)
+
+(defcustom skiff-generate-conversation-summary nil
+  "Whether title requests also update the conversation summary.
+Apply to automatic and on-demand title generation, using the same
+request. Replace the labeled summary paragraph in the H1 preamble. When
+nil, leave existing summaries untouched.
+
+Capture this preference when starting each title request. Summaries are
+not included in subsequent message history."
   :group 'skiff
   :type 'boolean)
 
@@ -97,8 +109,8 @@ Changes do not rewrite existing transcript text."
 
 (defcustom skiff-copy-shell-command nil
   "Whether whole-buffer fenced copies include the shell command.
-Affect only `skiff-copy-code-as-kill', not region copies or other copy
-formats.
+Affect `skiff-copy-code-as-kill' and `skiff-copy-code-to-register', not
+region copies or other copy formats.
 
 Capture commands run through `shell-command', including
 `async-shell-command', while this option is non-nil. Omit the command
@@ -165,9 +177,12 @@ Replace the conversation and message headings, including manual titles.
 Leave a trailing empty positional User heading unchanged.
 
 Send all message contents to the selected provider; charges may apply.
-Allow content edits while waiting, but reject changed message counts
-or unavailable conversation boundaries.  Same-count message reordering
-is not detected.  Do not save the buffer."
+Allow content edits while waiting, but reject changed message counts or
+unavailable conversation boundaries. Same-count message reordering is
+not detected. Do not save the buffer.
+
+When `skiff-generate-conversation-summary' is non-nil, also replace the
+labeled summary paragraph in the conversation preamble."
   (interactive)
   (unless (derived-mode-p 'markdown-mode)
     (user-error "This command requires a Markdown-derived mode"))
@@ -175,7 +190,8 @@ is not detected.  Do not save the buffer."
     (user-error "Skiff: Another pending LLM request in progress."))
   (barf-if-buffer-read-only)
   (syntax-propertize (point-max))
-  (let* ((start (copy-marker (skiff--conversation-pos-start)))
+  (let* ((summaryp skiff-generate-conversation-summary)
+         (start (copy-marker (skiff--conversation-pos-start)))
          (end (copy-marker (skiff--conversation-pos-end) t))
          (messages (skiff--conversation-get-messages))
          (count (length messages))
@@ -199,10 +215,17 @@ is not detected.  Do not save the buffer."
           (skiff--usage-finish 'completed)
           (condition-case err
               (progn
-                (skiff--conversation-set-all-titles
-                 start end count
-                 (skiff--llm-parse-conversation-titles
-                  text count skip-last))
+                (let ((titles
+                       (skiff--llm-parse-conversation-titles
+                        text count skip-last))
+                      (summary
+                       (when summaryp
+                         (skiff--llm-parse-summary text))))
+                  (atomic-change-group
+                    (skiff--conversation-set-all-titles
+                     start end count titles)
+                    (when summary
+                      (skiff--conversation-set-summary start summary))))
                 (setq skiff--request-token nil
                       skiff--request nil)
                 (skiff--request-progress "conversation titles applied." t))
@@ -285,6 +308,42 @@ the copied content only when the new wrapper is Markdown-labeled."
    (lambda (content)
      (skiff--markdown-prefix-lines "> " content))
    "a blockquote"))
+
+(defun skiff-copy-code-to-register
+    (register &optional beg end omit-language)
+  "Copy BEG to END, or buffer, as fenced Markdown to REGISTER.
+Replace the register's contents without changing the kill ring. With a
+prefix argument, omit the language identifier. Otherwise behave like
+`skiff-copy-code-as-kill'."
+  (interactive
+   (list (register-read-with-preview "Copy to register: ")
+         (when (use-region-p) (region-beginning))
+         (when (use-region-p) (region-end))
+         current-prefix-arg))
+  (let ((skiff--copy-register register))
+    (skiff-copy-code-as-kill beg end omit-language)))
+
+(defun skiff-copy-preformatted-to-register (register &optional beg end)
+  "Copy BEG to END, or buffer, as indented Markdown to REGISTER.
+Replace the register's contents without changing the kill ring.
+Otherwise behave like `skiff-copy-preformatted-as-kill'."
+  (interactive
+   (list (register-read-with-preview "Copy to register: ")
+         (when (use-region-p) (region-beginning))
+         (when (use-region-p) (region-end))))
+  (let ((skiff--copy-register register))
+    (skiff-copy-preformatted-as-kill beg end)))
+
+(defun skiff-copy-quote-to-register (register &optional beg end)
+  "Copy BEG to END, or buffer, as a Markdown blockquote to REGISTER.
+Replace the register's contents without changing the kill ring.
+Otherwise behave like `skiff-copy-quote-as-kill'."
+  (interactive
+   (list (register-read-with-preview "Copy to register: ")
+         (when (use-region-p) (region-beginning))
+         (when (use-region-p) (region-end))))
+  (let ((skiff--copy-register register))
+    (skiff-copy-quote-as-kill beg end)))
 
 (defun skiff-markdown-code-block-to-buffer ()
   "Display the fenced code block at point in a new buffer.
@@ -608,6 +667,9 @@ Only consider opening fences indented by fewer than four columns."
         (delete-region (car bounds) (cdr bounds)))
       (buffer-substring-no-properties (point-min) (point-max)))))
 
+(defvar skiff--copy-register nil
+  "Destination register for Markdown copies, or nil for the kill ring.")
+
 (defun skiff--copy-markdown-as-kill (beg end formatter description)
   "Copy BEG to END, or accessible buffer, using FORMATTER.
 DESCRIPTION names the formatting in the confirmation message."
@@ -621,12 +683,17 @@ DESCRIPTION names the formatting in the confirmation message."
            (unless regionp
              (concat "### `" (buffer-name) "`\n\n"))
            (funcall formatter content))))
-    (kill-new result)
+    (if skiff--copy-register
+        (set-register skiff--copy-register result)
+      (kill-new result))
     (deactivate-mark)
-    (message "Skiff: copied %s as %s (%d characters)"
+    (message "Skiff: copied %s as %s (%d characters)%s"
              (if regionp "region" "buffer")
              description
-             (length result))))
+             (length result)
+             (if skiff--copy-register
+                 (format " to register %c" skiff--copy-register)
+               ""))))
 
 (defun skiff--markdown-code-block
     (content &optional omit-language language)
@@ -983,23 +1050,40 @@ USAGE-CALLBACK must not signal an error."
       "final title-generation instruction.\n"
       "- assistant-title: summarize the latest assistant response.\n"
       "Each title should be at most %d characters, including spaces.\n"
-      "Use nonblank, single-line plain text without Markdown formatting.")
+      "Use nonblank, single-line plain text without Markdown formatting."
+      (when skiff-generate-conversation-summary
+        (concat
+         "\nAlso return conversation-summary: one plain-text paragraph "
+         "summarizing the entire supplied conversation.")))
      skiff-message-title-length)
     :response-format (skiff--llm-title-response-format))
    (skiff--llm-response-callback callback usage-callback)
    (skiff--request-callback #'skiff--request-fail)
    (and usage-callback t)))
 
+(defun skiff--llm-summary-schema (schema)
+  "Add a required summary to SCHEMA when configured.
+Do not mutate SCHEMA or its nested values."
+  (if (not skiff-generate-conversation-summary)
+      schema
+    (let ((result (copy-tree schema)))
+      (plist-put result :properties
+                 (append (plist-get result :properties)
+                         '(:conversation-summary (:type "string"))))
+      (plist-put result :required
+                 (vconcat (plist-get result :required)
+                          ["conversation-summary"]))
+      result)))
+
 (defun skiff--llm-title-response-format ()
-  "Return the JSON schema for generated titles."
-  '(
-    :type "object"
-    :properties
-    (
-     :conversation-title (:type "string")
-     :user-title (:type "string")
-     :assistant-title (:type "string"))
-    :required ["conversation-title" "user-title" "assistant-title"]))
+  "Return the JSON schema for generated titles and optional summary."
+  (skiff--llm-summary-schema
+   '(:type "object"
+     :properties
+     (:conversation-title (:type "string")
+      :user-title (:type "string")
+      :assistant-title (:type "string"))
+     :required ["conversation-title" "user-title" "assistant-title"])))
 
 (defun skiff--llm-parse-titles (json-string)
   "Return validated conversation, user, and assistant titles.
@@ -1037,16 +1121,21 @@ Include empty messages.  Optional USAGE-CALLBACK receives token counts."
       "message-titles containing one title per array entry, in order.\n"
       "Include a title even for an empty entry.\n"
       "Use nonblank, single-line plain text without Markdown formatting.\n"
-      "Each title should be at most %d characters, including spaces.")
+      "Each title should be at most %d characters, including spaces."
+      (when skiff-generate-conversation-summary
+        (concat
+         "\nAlso return conversation-summary: one plain-text paragraph "
+         "summarizing the entire supplied conversation.")))
      skiff-message-title-length)
     :response-format
-    '(
-      :type "object"
-      :properties
-      (
-       :conversation-title (:type "string")
-       :message-titles (:type "array" :items (:type "string")))
-      :required ["conversation-title" "message-titles"]))
+    (skiff--llm-summary-schema
+     '(
+       :type "object"
+       :properties
+       (
+        :conversation-title (:type "string")
+        :message-titles (:type "array" :items (:type "string")))
+       :required ["conversation-title" "message-titles"])))
    (skiff--llm-response-callback callback usage-callback)
    (skiff--request-callback #'skiff--request-fail)
    (and usage-callback t)))
@@ -1074,6 +1163,55 @@ discard the final entry before validating titles to be applied."
                      (not (string-match-p "[\r\n]" title)))
           (error "Expected nonblank, single-line titles")))
       titles)))
+
+(defun skiff--llm-parse-summary (text)
+  "Read a nonblank conversation summary from JSON TEXT.
+Collapse whitespace so the result is a single paragraph."
+  (let* ((json-object-type 'alist)
+         (json-key-type 'symbol)
+         (summary
+          (alist-get 'conversation-summary (json-read-from-string text))))
+    (unless (and (stringp summary) (not (string-blank-p summary)))
+      (error "Expected a nonblank conversation summary"))
+    (replace-regexp-in-string "[ \t\r\n]+" " " (string-trim summary))))
+
+(defun skiff--conversation-set-summary (start summary)
+  "Write SUMMARY in the preamble of the conversation at START.
+Replace a paragraph beginning with the inline label **Summary**.
+Ignore labels in code blocks and reject duplicate labels."
+  (save-excursion
+    (save-restriction
+      (widen)
+      (syntax-propertize (point-max))
+      (goto-char start)
+      (let ((end (skiff--conversation-pos-message-next))
+            found)
+        (unless end
+          (error "Conversation has no message heading"))
+        (narrow-to-region start end)
+        (goto-char (point-min))
+        (while (re-search-forward "^\\*\\*Summary\\*\\*[ \t]+" nil t)
+          (unless (markdown-code-block-at-point-p)
+            (when found
+              (error "Duplicate conversation summary labels"))
+            (setq found (line-beginning-position))))
+        (goto-char (or found (point-max)))
+        (if found
+            (let ((beg (point)))
+              (while (and (not (eobp))
+                          (not (looking-at-p "[ \t]*$")))
+                (forward-line 1))
+              (unless (eobp)
+                (forward-line 1))
+              (delete-region beg (point)))
+          (unless (save-excursion
+                    (forward-line -1)
+                    (looking-at-p "[ \t]*$"))
+            (insert-before-markers "\n")))
+        (let ((beg (point)))
+          (insert-before-markers "**Summary** " summary "\n\n")
+          (when auto-fill-function
+            (fill-region beg (point))))))))
 
 ;;;; Usage Accounting
 
@@ -1703,26 +1841,34 @@ persistence, then discard accounting even if persistence fails."
     (skiff--do-request-message)))
 
 (defun skiff--do-request-titles ()
-  "Generate titles for the completed exchange."
-  (skiff--request-progress "generating titles...")
-  (skiff--usage-start 'titles)
-  (skiff--request-launch
-   (lambda ()
-     (skiff--llm-send-title-request
-      skiff--request-messages
-      (lambda (json-string)
-        (skiff--usage-finish 'completed)
-        (condition-case err
-            (progn
-              (apply #'skiff--conversation-set-titles
-                     (skiff--llm-parse-titles json-string))
-              (setq skiff--request-token nil
-                    skiff--request nil)
-              (skiff--request-progress "done." t))
-          (error
-           (skiff--request-fail (car err)
-                                (error-message-string err)))))
-      (when skiff--usage #'skiff--usage-update)))))
+  "Generate titles and an optional summary for the completed exchange."
+  (let ((summaryp skiff-generate-conversation-summary))
+    (skiff--request-progress "generating titles...")
+    (skiff--usage-start 'titles)
+    (skiff--request-launch
+     (lambda ()
+       (skiff--llm-send-title-request
+        skiff--request-messages
+        (lambda (json-string)
+          (skiff--usage-finish 'completed)
+          (condition-case err
+              (progn
+                (let ((titles (skiff--llm-parse-titles json-string))
+                      (summary
+                       (when summaryp
+                         (skiff--llm-parse-summary json-string))))
+                  (atomic-change-group
+                    (apply #'skiff--conversation-set-titles titles)
+                    (when summary
+                      (skiff--conversation-set-summary
+                       skiff--request-conversation-start summary))))
+                (setq skiff--request-token nil
+                      skiff--request nil)
+                (skiff--request-progress "done." t))
+            (error
+             (skiff--request-fail (car err)
+                                  (error-message-string err)))))
+        (when skiff--usage #'skiff--usage-update))))))
 
 (defun skiff--do-request-message ()
   "Send request for assistant response message."

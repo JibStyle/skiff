@@ -55,9 +55,10 @@ enable `skiff-mode` to resume. Edits to history affect subsequent requests.
 - `M-x skiff-generate-conversation-titles`: one request to retitle the current
   conversation and all messages, except a trailing empty User placeholder.
   Replaces manual titles.
+- `skiff-generate-conversation-summary`: title requests also replace a labeled
+  preamble summary; disabled by default, with no additional request.
 - `skiff-message-title-length`: requested title length, not a hard limit.
-- `skiff-normalize-responses`: enabled by default; demotes response headings
-  and fills text when `auto-fill-function` is enabled. Formatting may change.
+- `skiff-normalize-responses`: demotes headings and optionally fills prose.
 - Optional [API usage logging](docs/usage.md) records best-effort statistics in
   conversation preambles; disabled by default.
 
