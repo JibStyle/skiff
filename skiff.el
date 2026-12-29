@@ -40,9 +40,9 @@
   :type 'boolean)
 
 (defcustom skiff-log-usage nil
-  "Whether to report API usage and record it in conversation preambles.
-Capture this preference and `skiff-usage-columns' when sending.
-Account for answer and title requests separately.
+  "Whether to report and log API usage for conversations and messages.
+Capture this preference and `skiff-usage-columns' when sending. Account
+for answer and title requests separately.
 
 Missing usage is unknown, not zero.  Cancelled or failed requests may
 still incur charges.  Statistics are editable, best-effort records,
@@ -56,12 +56,13 @@ When nil, leave existing usage logs untouched."
 (defcustom skiff-usage-columns
   '(finished kind outcome input-tokens output-tokens
              total-tokens elapsed-seconds)
-  "Ordered columns to persist in conversation usage logs.
-Nil means no persistent usage table; echo-area reporting remains enabled.
+  "Ordered columns to persist in conversation and message usage logs.
+Nil means no persistent usage table; echo-area reporting remains
+enabled.
 
-Column changes take effect on a subsequent logging sequence.  Removed
-historical fields will be discarded when its log is successfully updated.
-Newly added historical fields will be blank.
+Column changes take effect on a subsequent logging sequence. Removed
+historical fields will be discarded when its log is successfully
+updated. Newly added historical fields will be blank.
 
 The model column contains a best-effort label, not a verified model ID."
   :group 'skiff
@@ -600,24 +601,36 @@ When OMIT-LANGUAGE is non-nil, omit the language identifier."
       (and (ignore-errors (skiff--markdown-forward-to-level 2))
            (point)))))
 
+(defun skiff--message-content-start (beg end)
+  "Return the content start within message body bounds BEG and END.
+Skip an optional metadata block anchored at BEG.  Treat its contents
+as inert text.  Signal an error for an unterminated block."
+  (save-excursion
+    (goto-char beg)
+    (when (looking-at "<!-- skiff:message-metadata -->$")
+      (forward-line 1)
+      (unless (re-search-forward
+               "^<!-- /skiff:message-metadata -->$" end t)
+        (user-error "Skiff: Unterminated message metadata"))
+      (skip-chars-forward " \t\r\n" end))
+    (point)))
+
 (defun skiff--conversation-get-message ()
-  "Get message at point."
+  "Get message content at point, excluding optional metadata."
   (save-mark-and-excursion
-    (let* ((beg (save-excursion
-                  (skiff--markdown-up-to-level 2)
-                  (forward-line 1)
-                  (skip-chars-forward " \t\r\n")
-                  (point)))
-           (end (save-excursion
-                  (skiff--markdown-up-to-level 2)
-                  (goto-char (or (skiff--conversation-pos-message-next)
-                                 (skiff--conversation-pos-end)))
-                  (skip-chars-backward " \t\r\n" beg)
-                  (point))))
-      (buffer-substring-no-properties beg end))))
+    (skiff--markdown-up-to-level 2)
+    (let ((end (or (skiff--conversation-pos-message-next)
+                   (skiff--conversation-pos-end))))
+      (forward-line 1)
+      (skip-chars-forward " \t\r\n" end)
+      (let ((beg (skiff--message-content-start (point) end)))
+        (goto-char end)
+        (skip-chars-backward " \t\r\n" beg)
+        (buffer-substring-no-properties beg (point))))))
 
 (defun skiff--conversation-get-messages ()
   "Get messages from current buffer, reporting progress."
+  (syntax-propertize (point-max))
   (let ((progress
          (make-progress-reporter "Skiff: collecting messages...")))
     (redisplay)
@@ -1118,11 +1131,11 @@ Encode markup characters as HTML entities, including pipe delimiters."
      ((eq (nth 3 spec) 'decimal) (format "%.1f" value))
      (t (skiff--usage-cell-text value)))))
 
-(defun skiff--usage-render (records columns)
+(defun skiff--usage-render (records columns &optional omit-totals)
   "Return a labeled Markdown usage log for RECORDS and COLUMNS.
-RECORDS are in chronological order.  The final data row holds totals.
-Return an empty string when COLUMNS is nil.  Do not modify any buffer."
-  (skiff--usage-merge-table nil records columns))
+RECORDS are chronological.  Omit the totals row when OMIT-TOTALS
+is non-nil.  Return an empty string when COLUMNS is nil."
+  (skiff--usage-merge-table nil records columns omit-totals))
 
 (defun skiff--usage-number (cell type)
   "Parse numeric CELL of TYPE, returning nil for a blank cell.
@@ -1251,10 +1264,10 @@ other columns."
          (or cell "")))
      columns)))
 
-(defun skiff--usage-render-rows (rows columns)
+(defun skiff--usage-render-rows (rows columns &optional omit-totals)
   "Return a labeled usage table for rendered ROWS and COLUMNS.
-Append a freshly calculated totals row.  Do not modify any buffer.
-Callers must supply safe, single-line rendered cell strings."
+Append calculated totals unless OMIT-TOTALS is non-nil. Do not modify
+any buffer. Callers must supply safe, single-line rendered cell strings."
   (skiff--usage-check-columns columns)
   (if (null columns)
       ""
@@ -1269,7 +1282,8 @@ Callers must supply safe, single-line rendered cell strings."
            (all-rows
             (append (list headings)
                     rows
-                    (list (skiff--usage-row-totals rows columns)))))
+                    (unless omit-totals
+                      (list (skiff--usage-row-totals rows columns))))))
       (with-temp-buffer
         (markdown-mode)
         (insert "**API usage**\n\n")
@@ -1288,14 +1302,16 @@ Callers must supply safe, single-line rendered cell strings."
           (markdown-table-align))
         (buffer-substring-no-properties (point-min) (point-max))))))
 
-(defun skiff--usage-merge-table (table records columns)
+(defun skiff--usage-merge-table
+    (table records columns &optional omit-totals)
   "Render historical TABLE followed by new RECORDS using COLUMNS.
-TABLE is nil or a value returned by `skiff--usage-read-table'.
-RECORDS are in chronological order.
+TABLE is nil or a value returned by `skiff--usage-read-table'. RECORDS
+are in chronological order.
 
 Discard removed historical fields and leave newly added fields blank.
-Preserve retained historical cells without escaping them again.
-Return an empty string when COLUMNS is nil."
+Preserve retained historical cells without escaping them again. Return
+an empty string when COLUMNS is nil. Omit the totals row when
+OMIT-TOTALS is non-nil."
   (skiff--usage-check-columns columns)
   (if (null columns)
       ""
@@ -1309,7 +1325,7 @@ Return an empty string when COLUMNS is nil."
                   (skiff--usage-cell record column))
                 columns))
              records))))
-      (skiff--usage-render-rows rows columns))))
+      (skiff--usage-render-rows rows columns omit-totals))))
 
 (defun skiff--usage-target ()
   "Capture heading and first-message markers for this conversation."
@@ -1465,6 +1481,48 @@ Signal errors for the progress reporter to display without failing chat."
           (set-marker marker nil)))))
   (setq skiff--usage nil))
 
+(defun skiff--usage-persist-message ()
+  "Write this send sequence's usage under its assistant heading.
+Include answer and automatic-title records. Leave title-only operations
+and sequences with no selected columns alone. Do not save the buffer's
+file."
+  (let ((records (reverse (plist-get skiff--usage :records)))
+        (columns (plist-get skiff--usage :columns))
+        (target (plist-get skiff--usage :target))
+        (assistant skiff--request-assistant-start))
+    (when (and columns assistant
+               (cl-find 'answer records
+                        :key (lambda (record)
+                               (plist-get record :kind))))
+      (unless (and (markerp assistant)
+                   (eq (marker-buffer assistant) (current-buffer)))
+        (error "Assistant usage target is unavailable"))
+      (save-excursion
+        (save-restriction
+          (widen)
+          (syntax-propertize (point-max))
+          (let ((bounds (skiff--usage-preamble target)))
+            (goto-char assistant)
+            (unless (= (skiff--conversation-pos-start) (car bounds))
+              (error "Assistant is no longer in the target conversation")))
+          (skiff--markdown-up-to-level 2)
+          (let ((end (or (skiff--conversation-pos-message-next)
+                         (skiff--conversation-pos-end)))
+                (rendered
+                 (concat
+                  "<!-- skiff:message-metadata -->\n"
+                  (skiff--usage-render
+                   records columns (= (length records) 1))
+                  "<!-- /skiff:message-metadata -->\n\n")))
+            (forward-line 1)
+            (skip-chars-forward " \t\r\n" end)
+            (let* ((beg (point))
+                   (content (skiff--message-content-start beg end)))
+              (atomic-change-group
+                (delete-region beg content)
+                (goto-char beg)
+                (insert-before-markers rendered)))))))))
+
 ;;;; Request Handling
 
 (defun skiff--request-callback (callback)
@@ -1486,8 +1544,8 @@ Signal errors for the progress reporter to display without failing chat."
 
 (defun skiff--request-progress (text &optional final)
   "Display request progress TEXT and settled API usage.
-When FINAL is non-nil, attempt transcript persistence and discard
-accounting even if persistence fails."
+When FINAL is non-nil, independently attempt conversation and message
+persistence, then discard accounting even if persistence fails."
   (unwind-protect
       (let ((summary
              (condition-case nil
@@ -1497,13 +1555,21 @@ accounting even if persistence fails."
              (when final
                (condition-case err
                    (progn (skiff--usage-persist) nil)
+                 (error (error-message-string err)))))
+            (message-error
+             (when final
+               (condition-case err
+                   (progn (skiff--usage-persist-message) nil)
                  (error (error-message-string err))))))
         (message
-         "Skiff: %s%s%s"
+         "Skiff: %s%s%s%s"
          text
          (if summary (concat " " summary) "")
          (if persistence-error
              (concat "; usage log unchanged: " persistence-error)
+           "")
+         (if message-error
+             (concat "; message usage unchanged: " message-error)
            ""))
         (redisplay))
     (when final

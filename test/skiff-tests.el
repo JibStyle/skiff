@@ -725,6 +725,20 @@
                         ('failed "failed")
                         ('cancelled "cancelled")
                         (_ "completed"))))))
+          (unless (eq scenario 'disabled)
+            (goto-char (point-min))
+            (search-forward "<!-- skiff:message-metadata -->")
+            (let* ((beg (point))
+                   (end (search-forward
+                         "<!-- /skiff:message-metadata -->"))
+                   (metadata
+                    (buffer-substring-no-properties beg end)))
+              (should (string-match-p "\\_<answer\\_>" metadata))
+              (should
+               (eq (not (null (string-search "Known total" metadata)))
+                   (eq scenario 'titles)))
+              (when (eq scenario 'titles)
+                (should (string-match-p "\\_<titles\\_>" metadata)))))
           ;; No usage metadata entered either prompt.
           (dolist (prompt prompts)
             (should-not
@@ -990,3 +1004,34 @@
         (should-not (string-search before result))
         (should-not (string-search after result))
         (should (string-suffix-p suffix result))))))
+
+(ert-deftest skiff-message-metadata-extraction ()
+  (dolist (metadata
+           '(""
+             "<!-- skiff:message-metadata -->\n\
+Private usage text.\n<!-- /skiff:message-metadata -->\n\n"))
+    (with-temp-buffer
+      (markdown-mode)
+      (insert "# Conversation\n\n## User\n\n" metadata
+              "Question\n\n## Assistant\n\n" metadata "Answer\n")
+      (goto-char (point-min))
+      (should (equal (skiff--conversation-get-messages)
+                     '("Question" "Answer"))))))
+
+(ert-deftest skiff-message-usage-optional-totals ()
+  (let* ((answer '(:kind answer :input-tokens 10))
+         (titles '(:kind titles :input-tokens 4))
+         (columns '(kind input-tokens)))
+    (should-not
+     (string-search
+      "Known total"
+      (skiff--usage-render (list answer) columns t)))
+    (should
+     (string-search
+      "Known total"
+      (skiff--usage-render (list answer titles) columns)))
+    ;; Existing conversation rendering still includes single-row totals.
+    (should
+     (string-search
+      "Known total"
+      (skiff--usage-render (list answer) columns)))))

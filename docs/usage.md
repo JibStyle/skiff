@@ -47,3 +47,25 @@ still reveal sensitive activity when transcripts are shared.
 Updates occur when a sequence settles. An Emacs exit or dependency callback
 failure may lose usage. Ambiguous or malformed logs are left untouched and
 reported through progress messages. Historical text remains user-editable.
+
+## Message metadata
+
+Each logged send also records its answer usage under the assistant heading.
+Automatic title usage joins that message's table; on-demand conversation
+retitling remains conversation-log-only. Single-record message tables omit
+totals; multiple-record tables include them.
+
+The metadata block begins at the first nonblank line after the H2 heading with
+`<!-- skiff:message-metadata -->` and ends with `<!-- /skiff:message-metadata
+-->`, each on its own line. Everything inside is inert text excluded from
+message history and title requests, even when logging is disabled. An
+unterminated block prevents message collection.
+
+Message records supplement the conversation log; conversation totals never sum
+message tables. They describe API calls, including full input context, not
+tokens attributable solely to the assistant's text. Failed or cancelled calls
+are recorded with whatever usage is available.
+
+Both locations use the preferences captured for the sequence. Existing message
+tables are not migrated or backfilled. No selected columns means no new message
+table. Both logs are written independently at settlement.
